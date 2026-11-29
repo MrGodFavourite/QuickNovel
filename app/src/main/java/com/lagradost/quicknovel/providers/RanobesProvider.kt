@@ -1,10 +1,12 @@
 package com.lagradost.quicknovel.providers
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.quicknovel.*
 import com.lagradost.quicknovel.util.AppUtils.parseJson
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import java.net.URLEncoder
 
 object RanobesProvider : MainAPI() {
     override val name = "Ranobes"
@@ -51,130 +53,192 @@ object RanobesProvider : MainAPI() {
         "Xuanhuan" to "Xuanhuan",
         "Wuxia" to "Wuxia",
         "Yaoi" to "Yaoi",
+        "Yuri" to "Yuri",
     )
 
-    private val baseHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (X11; Linux x86_64; rv:101.0) Gecko/20100101 Firefox/101.0",
-    )
+    private val coverUrlRegex = Regex("""url\(\s*['"]?([^'")\s]+)""")
+    private val bookIdRegex = Regex("""/novels/(\d+)""")
+    private val firstIntRegex = Regex("""\d+""")
+    private val windowDataRegex = Regex("""window\.__DATA__\s*=\s*(\{.*\})""", RegexOption.DOT_MATCHES_ALL)
 
+    private fun coverFromStyle(style: String?): String? {
+        if (style.isNullOrBlank()) return null
+        val match = coverUrlRegex.find(style) ?: return null
+        return fixUrlNull(match.groupValues[1])
+    }
+
+    private fun parseSearchCards(document: Document): List<SearchResponse> {
+        val cards = document.select("article.shortstory").ifEmpty {
+            document.select("article.block.story").ifEmpty {
+                document.select("div.short-cont")
+            }
+        }
+        val seen = HashSet<String>()
+        return cards.mapNotNull { card ->
+            val link = card.selectFirst("h2.title > a") ?: card.selectFirst(".title a[href]")
+                ?: return@mapNotNull null
+            val href = fixUrlNull(link.attr("href")) ?: return@mapNotNull null
+            if (!href.contains("/novels/") || !seen.add(href)) return@mapNotNull null
+            val title = link.text().trim()
+            if (title.isBlank()) return@mapNotNull null
+
+            newSearchResponse(name = title, url = href) {
+                posterUrl = coverFromStyle(
+                    (card.selectFirst("figure.cover")
+                        ?: card.selectFirst("div.cont.showcont > div > a > figure"))
+                        ?.attr("style")
+                )
+            }
+        }
+    }
 
     override suspend fun loadMainPage(
         page: Int, mainCategory: String?, orderBy: String?, tag: String?
     ): HeadMainPageResponse {
-        val url = if (page <= 1) "$mainUrl/tags/genre/$tag/"
-        else "$mainUrl/tags/genre/$tag/page/$page/"
-
-        val document = app.get(url, headers = baseHeaders).document
-
-        val returnValue = document.select("div.short-cont").mapNotNull { h ->
-            val h2 = h.selectFirst("h2.title > a") ?: return@mapNotNull null
-            newSearchResponse(name = h2.text(), url = h2.attr("href") ?: return@mapNotNull null) {
-                posterUrl = fixUrlNull(
-                    h.selectFirst("div.cont.showcont > div > a > figure")?.attr("style")
-                        ?.replace("""background-image: url(""", "")?.replace(");", "")
-                )
-            }
+        val url = if (tag.isNullOrBlank()) {
+            if (page <= 1) "$mainUrl/novels/" else "$mainUrl/novels/page/$page/"
+        } else {
+            if (page <= 1) "$mainUrl/tags/genre/$tag/" else "$mainUrl/tags/genre/$tag/page/$page/"
         }
-        return HeadMainPageResponse(url, returnValue)
+
+        val document = app.get(url).document
+        return HeadMainPageResponse(url, parseSearchCards(document))
     }
 
-    private fun getChapters(document: Document): List<ChapterData> {
+    private suspend fun getChapters(document: Document, bookUrl: String): List<ChapterData> {
+        val bookId = bookIdRegex.find(bookUrl)?.groupValues?.getOrNull(1)
         val chapterListUrl = fixUrlNull(document.selectFirst("a.read-continue")?.attr("href"))
-        val totalChapters =
-            document.selectFirst("li[title=\"Glossary + illustrations + division of chapters, etc.\"] span")
-                ?.text()?.replace(Regex("[^0-9]"), "")?.toIntOrNull() ?: 0
-        if (totalChapters > 25) {
-            return (0..<totalChapters).map { chapterNumber ->
-                val chapterUrl = "$chapterListUrl-------$chapterNumber-------$totalChapters"
-                newChapterData("Chapter ${chapterNumber + 1}", chapterUrl)
+            ?: bookId?.let { "$mainUrl/chapters/$it/" }
+
+        val firstPageData = chapterListUrl?.let { url ->
+            try {
+                parseChaptersData(app.get(url).document)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        if (firstPageData != null && chapterListUrl != null) {
+            val totalChapters = firstPageData.countAll?.toInt()?.takeIf { it > 0 }
+                ?: firstPageData.chapters.size
+            val limit = firstPageData.limit?.toInt()?.takeIf { it > 0 } ?: 25
+
+            if (totalChapters > firstPageData.chapters.size) {
+                return (0 until totalChapters).map { chapterNumber ->
+                    val chapterUrl =
+                        "$chapterListUrl-------$chapterNumber-------$totalChapters-------$limit"
+                    newChapterData("Chapter ${chapterNumber + 1}", chapterUrl)
+                }
             }
 
+            if (firstPageData.chapters.isNotEmpty()) {
+                return firstPageData.chapters.reversed().mapIndexedNotNull { index, ch ->
+                    val link = fixUrlNull(ch.link) ?: return@mapIndexedNotNull null
+                    val title = ch.title?.trim()?.takeIf { it.isNotBlank() }
+                        ?: "Chapter ${index + 1}"
+                    newChapterData(title, link)
+                }
+            }
+        }
+
+        val fallbackTotal = document.selectFirst("li[title*=\"Glossary\"] span")
+            ?.text()?.let { firstIntRegex.find(it)?.value?.toIntOrNull() } ?: 0
+        if (fallbackTotal > 25 && chapterListUrl != null) {
+            return (0 until fallbackTotal).map { chapterNumber ->
+                val chapterUrl = "$chapterListUrl-------$chapterNumber-------$fallbackTotal"
+                newChapterData("Chapter ${chapterNumber + 1}", chapterUrl)
+            }
         }
 
         return document.select("ul.chapters-scroll-list li").reversed()
             .mapIndexedNotNull { index, li ->
-                val name = li.selectFirst("span.title")?.text() ?: "Chapter $index"
-                val url = li.selectFirst("a")?.attr("href") ?: ""
+                val name = li.selectFirst("span.title")?.text()?.trim()
+                    ?.takeIf { it.isNotBlank() } ?: "Chapter ${index + 1}"
+                val url = fixUrlNull(li.selectFirst("a")?.attr("href"))
+                    ?: return@mapIndexedNotNull null
                 newChapterData(name, url)
             }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val document = app.post(
-            "$mainUrl/index.php?do=search/", headers = mapOf(
-                "referer" to mainUrl,
-                "content-type" to "application/x-www-form-urlencoded",
-            ), data = mapOf(
-                "do" to "search",
-                "subaction" to "search",
-                "search_start" to "0",
-                "full_search" to "0",
-                "result_from" to "1",
-                "story" to query,
-                "dosearch" to "Start search",
-                """dofullsearch\""" to "Advanced"
-            )
-        ).document
-
-
-        return document.select("div.short-cont").mapNotNull { h ->
-            val h2 = h.selectFirst("h2.title > a")
-            val cUrl = h2?.attr("href") ?: return@mapNotNull null
-            val name = h2.text() ?: return@mapNotNull null
-            newSearchResponse(name = name, url = cUrl) {
-                posterUrl = fixUrlNull(
-                    h.selectFirst("div.cont.showcont > div > a > figure")?.attr("style")
-                        ?.replace("""background-image: url(""", "")?.replace(");", "")
-                )
-                //latestChapter = h.nextElementSibling()?.selectFirst("div > a")?.attr("href")
-            }
-        }
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val encoded = URLEncoder.encode(trimmed, "UTF-8").replace("+", "%20")
+        val url = "$mainUrl/f/l.title=$encoded/sort=news_read/order=desc"
+        val document = app.get(url).document
+        return parseSearchCards(document)
     }
 
     override suspend fun load(url: String): LoadResponse? {
         val document = app.get(url).document
-        val name = document.selectFirst("h1.title")?.ownText() ?: return null
-        val chapters = getChapters(document)
-        return newStreamResponse(url = url, name = name, data = chapters) {
-            author = document.select("h1.title > span").last()?.text()
-            tags = document.select("#mc-fs-genre > div > a").map {
-                it.text()
-            }
-            try {
-                score = Score.from5(
-                    document.selectFirst("#rate_b > div > div > div > span.bold")?.text()
-                        ?.substringBefore("/")
-                )
+        val name = document.selectFirst("h1.title")?.clone()?.apply {
+            select(".subtitle, [hidden]").remove()
+        }?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: document.selectFirst("meta[property='og:title']")?.attr("content")?.trim()
+                ?.takeIf { it.isNotBlank() }
+            ?: return null
 
-                peopleVoted = document.selectFirst("div.rate-stat-num > span.small.grey")?.text()!!
-                    .filter { it.isDigit() }.toInt()
+        val chapters = getChapters(document, url)
+        return newStreamResponse(url = url, name = name, data = chapters) {
+            val authorsList = document.select(".r-fullstory-spec li")
+                .firstOrNull { it.text().trim().startsWith("Authors:") }
+                ?.select("a")?.mapNotNull { it.text().trim().takeIf(String::isNotBlank) }
+                ?.joinToString(", ")
+            author = authorsList?.takeIf { it.isNotBlank() }
+                ?: document.select("h1.title > span").last()?.text()
+
+            tags = document.select("#mc-fs-genre a")
+                .mapNotNull { it.text().trim().takeIf(String::isNotBlank) }
+                .distinct()
+
+            try {
+                val ratingText = (document.selectFirst("#rate_b > div > div > div > span.bold")
+                    ?: document.selectFirst(".rate-stat-num .bold"))
+                    ?.text()?.substringBefore("/")
+                score = Score.from5(ratingText)
+                peopleVoted = document.selectFirst("div.rate-stat-num > span.small.grey")?.text()
+                    ?.filter { it.isDigit() }?.toIntOrNull()
             } catch (_: Throwable) {
             }
-            synopsis = document.selectFirst("div.moreless")?.text()
+
+            val descEl = (document.selectFirst(".r-desription .moreless")
+                ?: document.selectFirst("div.moreless")
+                ?: document.selectFirst(".r-desription .cont-text"))?.clone()
+            descEl?.select("span.grey, script, style")?.remove()
+            synopsis = descEl?.text()?.trim()
+
             views =
                 document.selectFirst("#fs-info > div.r-fullstory-spec > ul:nth-child(2) > li:nth-child(1) > span")
                     ?.text()?.filter { it.isDigit() }?.toIntOrNull()
-            posterUrl =
-                fixUrl(document.select("div.poster > a > img").attr("src").substringAfter("/"))
+
+            posterUrl = fixUrlNull(document.selectFirst("meta[property='og:image']")?.attr("content"))
+                ?: coverFromStyle(document.selectFirst(".r-fullstory-poster figure.cover")?.attr("style"))
+                ?: fixUrlNull(document.selectFirst("div.poster > a > img")?.attr("src"))
+
             val statusHeader =
                 document.selectFirst("li[title=Original status in: Chinese, Japanese, English, etc.] > span")
+                    ?: document.select(".r-fullstory-spec li")
+                        .firstOrNull { it.text().trim().startsWith("Status in COO") }
+                        ?.selectFirst("a")
             setStatus(statusHeader?.text())
+
             related = getRelated(document)
             reviewData = document.selectFirst("input[name=newsid]")?.attr("value")
+                ?.takeIf { it.isNotBlank() }
+                ?: bookIdRegex.find(url)?.groupValues?.getOrNull(1)
         }
     }
 
     private fun getRelated(dc: Document): List<SearchResponse> {
         return dc.select("div.tab-content > div.tab-pane > div.story_line").mapNotNull { element ->
-            val href = element.selectFirst("a")?.attr("href") ?: return@mapNotNull null
-            val title = element.selectFirst("span.title")?.text() ?: return@mapNotNull null
+            val href = fixUrlNull(element.selectFirst("a")?.attr("href")) ?: return@mapNotNull null
+            val title = element.selectFirst("span.title")?.text()?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             newSearchResponse(
                 name = title,
                 url = href
             ) {
-                posterUrl =
-                    element.selectFirst("i.image.cover")?.attr("style")?.substringAfter(":url(")
-                        ?.substringBefore(")")
+                posterUrl = coverFromStyle(element.selectFirst("i.image.cover")?.attr("style"))
             }
         }
     }
@@ -191,13 +255,12 @@ object RanobesProvider : MainAPI() {
         return document.select("div.comment").mapNotNull { item ->
             val info = item.selectFirst("div.com_info")
             val body = item.selectFirst("div.com_content")
-
             val contentElement = body?.selectFirst("div.cont-text")
 
             val isSpoiler =
-                contentElement?.getElementsByClass(".spoiler-cont")?.isNotEmpty() == true
+                contentElement?.getElementsByClass("spoiler-cont")?.isNotEmpty() == true
 
-            val reviewTxt = contentElement?.text() ?: ""
+            val reviewTxt = contentElement?.text()?.trim() ?: ""
             if (reviewTxt.isBlank()) return@mapNotNull null
 
             val scoreRaw = item.selectFirst("span.review-rating-num")?.text()?.toFloatOrNull()
@@ -206,77 +269,94 @@ object RanobesProvider : MainAPI() {
             newReview(reviewTxt) {
                 username = info?.selectFirst(".name")?.text()
                 date = info?.selectFirst("time")?.text()
-                avatarUrl = info?.selectFirst(".avatar .cover")?.attr("style")
-                    ?.substringAfter("url(")
-                    ?.substringBefore(")")
-                    ?.replace("'", "")
-
+                avatarUrl = coverFromStyle(info?.selectFirst(".avatar .cover")?.attr("style"))
                 rating = overallScore
                 containsSpoilers = isSpoiler
             }
         }
     }
 
+    private fun parseChaptersData(document: Document): Root? {
+        val chaptersScript = document.selectFirst("script#chapters-data")?.data()?.trim()
+        if (!chaptersScript.isNullOrBlank()) {
+            try {
+                return parseJson<Root>(chaptersScript)
+            } catch (_: Throwable) {
+            }
+        }
+
+        for (scriptEl in document.select("script:containsData(window.__DATA__)")) {
+            val match = windowDataRegex.find(scriptEl.data()) ?: continue
+            val jsonString = match.groupValues[1].trim()
+            try {
+                return parseJson<Root>(jsonString)
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
     private fun getChapter(document: Document): List<String> {
-        val script = document.selectFirst("script:containsData(window.__DATA__)")
-            ?.data() ?: return emptyList()
-        val jsonString = script
-            .substringAfter("window.__DATA__ =")
-            .substringBeforeLast("}")
-            .trim() + "}"
-        return parseJson<Root>(jsonString).chapters.map { it.link }.reversed()
+        return parseChaptersData(document)?.chapters?.mapNotNull { fixUrlNull(it.link) }?.reversed()
+            ?: emptyList()
     }
 
     private fun getPaginationPositionAndRelativeIndexDescendant(
-        arguments: List<String>,
+        chapterBigIndex: Int,
+        totalChapters: Int,
         itemsPerPage: Int
-    ): Pair<Int, Int> {
-        val chapterBigIndex = arguments[1].toInt()
-        val totalChapters = arguments[2].toInt()
+    ): Pair<Int, Int>? {
+        if (totalChapters <= 0 || itemsPerPage <= 0 || chapterBigIndex !in 0 until totalChapters) {
+            return null
+        }
         val totalPages = (totalChapters + itemsPerPage - 1) / itemsPerPage
-
         val page = (totalChapters - 1 - chapterBigIndex) / itemsPerPage + 1
-
-        val chaptersInLastPage = totalChapters % itemsPerPage.let {
+        val chaptersInLastPage = (totalChapters % itemsPerPage).let {
             if (it == 0) itemsPerPage else it
         }
-
         val index = if (page == totalPages) {
             chapterBigIndex % itemsPerPage
         } else {
             (chapterBigIndex - chaptersInLastPage) % itemsPerPage
         }
-
         return page to index
     }
 
     override suspend fun loadHtml(url: String): String? {
         val chapterData = url.split("-------")
-        if (chapterData.size < 3) {
-            val dc = app.get(url, headers = baseHeaders).document
-            return (dc.selectFirst("#dle-content > article > div.block.story.shortstory > h1")
-                ?.html() ?: "") +
-                    (dc.selectFirst("#arrticle")?.html() ?: return null)
+        val targetUrl = if (chapterData.size < 3) {
+            url
+        } else {
+            val baseUrl = chapterData[0].removeSuffix("/")
+            val chapterBigIndex = chapterData[1].toIntOrNull() ?: return null
+            val totalChapters = chapterData[2].toIntOrNull() ?: return null
+            val itemsPerPage = chapterData.getOrNull(3)?.toIntOrNull()?.takeIf { it > 0 } ?: 25
+
+            val (page, index) = getPaginationPositionAndRelativeIndexDescendant(
+                chapterBigIndex,
+                totalChapters,
+                itemsPerPage
+            ) ?: return null
+
+            val pageUrl = if (page <= 1) "$baseUrl/" else "$baseUrl/page/$page/"
+            val document = app.get(pageUrl).document
+            val chaptersInPage = getChapter(document)
+
+            chaptersInPage.getOrNull(index) ?: return null
         }
 
-        val baseUrl = chapterData[0].removeSuffix("/")
-        val itemsPerPage = 25
+        val dc = app.get(targetUrl).document
+        val titleEl = dc.selectFirst("#dle-content > article > div.block.story.shortstory > h1")
+            ?: dc.selectFirst("h1.title")
+        val title = titleEl?.clone()?.apply {
+            select(".subtitle, [hidden], span.grey").remove()
+        }?.outerHtml() ?: ""
 
-        val (page, index) = getPaginationPositionAndRelativeIndexDescendant(
-            chapterData,
-            itemsPerPage
-        )
+        val content = (dc.selectFirst("#arrticle") ?: dc.selectFirst("div.text"))?.clone()
+            ?: return null
 
-        val pageUrl = if (page <= 1) "$baseUrl/" else "$baseUrl/page/$page/"
-        val document = app.get(pageUrl, headers = baseHeaders).document
-        val chaptersInPage = getChapter(document)
-
-        val chapterUrl = chaptersInPage.getOrNull(index) ?: return null
-
-        val dc = app.get(chapterUrl, headers = baseHeaders).document
-        val title =
-            dc.selectFirst("#dle-content > article > div.block.story.shortstory > h1")?.html() ?: ""
-        val content = dc.selectFirst("#arrticle") ?: return null
+        content.select("script, style, ins, iframe, .free-support-top, [id^=bg-ssp], .adsbygoogle")
+            .remove()
 
         content.select("img").forEach { img ->
             val src = img.attr("src")
@@ -288,47 +368,49 @@ object RanobesProvider : MainAPI() {
         return title + content.html()
     }
 
-
+    @JsonIgnoreProperties(ignoreUnknown = true)
     data class Root(
         @JsonProperty("book_title")
-        val bookTitle: String,
+        val bookTitle: String? = null,
         @JsonProperty("book_link")
-        val bookLink: String,
+        val bookLink: String? = null,
         @JsonProperty("book_id")
-        val bookId: Long,
+        val bookId: Long? = null,
         @JsonProperty("chapters")
-        val chapters: List<Chapter>,
+        val chapters: List<Chapter> = emptyList(),
         @JsonProperty("pages_count")
-        val pagesCount: Long,
+        val pagesCount: Long? = null,
         @JsonProperty("count_all")
-        val countAll: Long,
+        val countAll: Long? = null,
         @JsonProperty("cstart")
-        val cstart: Long,
+        val cstart: Long? = null,
         @JsonProperty("limit")
-        val limit: Long,
+        val limit: Long? = null,
         @JsonProperty("search")
-        val search: String,
+        val search: String? = null,
         @JsonProperty("default")
-        val default: List<Any?>,
+        val default: List<Any?>? = null,
         @JsonProperty("search_timeout")
-        val searchTimeout: Any?,
+        val searchTimeout: Any? = null,
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     data class Chapter(
         @JsonProperty("id")
-        val id: String,
+        val id: String? = null,
         @JsonProperty("title")
-        val title: String,
+        val title: String? = null,
         @JsonProperty("date")
-        val date: String,
+        val date: String? = null,
         @JsonProperty("comm_num")
-        val commNum: String,
+        val commNum: String? = null,
         @JsonProperty("show_date")
-        val showDate: String?,
+        val showDate: String? = null,
         @JsonProperty("link")
-        val link: String,
+        val link: String? = null,
     )
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     data class RanobesCommentsResponse(
         @JsonProperty("comments") val comments: String? = null
     )
