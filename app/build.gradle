@@ -33,8 +33,13 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
+            // Optimized build for daily use. R8 on by default; disable with -PminifyRelease=false if anything crashes.
+            def minify = (project.findProperty('minifyRelease') ?: 'true') == 'true'
+            minifyEnabled minify
+            shrinkResources minify
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // Fork build: sign with the debug key so the APK installs without a custom keystore
+            signingConfig signingConfigs.debug
         }
         debug {
             buildConfigField("boolean", "BETA", "true")
