@@ -4,6 +4,9 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.quicknovel.*
 import com.lagradost.quicknovel.util.AppUtils.parseJson
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
@@ -15,7 +18,7 @@ object RanobesProvider : MainAPI() {
     override val iconId = R.drawable.icon_ranobes
     override val iconBackgroundId = R.color.white
     override val usesCloudFlareKiller = true
-    override val rateLimitTime = 2000L
+    override val rateLimitTime = 3000L
     override val hasReviews = true
 
     override val tags = listOf(
@@ -59,36 +62,49 @@ object RanobesProvider : MainAPI() {
     private val coverUrlRegex = Regex("""url\(\s*['"]?([^'")\s]+)""")
     private val bookIdRegex = Regex("""/novels/(\d+)""")
     private val firstIntRegex = Regex("""\d+""")
-    private val windowDataPrefixRegex = Regex("""window\.__DATA__\s*=\s*\{""")
+    private val windowDataRegex =
+        Regex("""window\.__DATA__\s*=\s*(\{.*\})""", RegexOption.DOT_MATCHES_ALL)
 
-    private fun extractWindowDataJson(script: String): String? {
-        val marker = windowDataPrefixRegex.find(script) ?: return null
-        val start = marker.range.last
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (i in start until script.length) {
-            val c = script[i]
-            if (inString) {
-                if (escaped) {
-                    escaped = false
-                } else if (c == '\\') {
-                    escaped = true
-                } else if (c == '"') {
-                    inString = false
-                }
-            } else {
-                when (c) {
-                    '"' -> inString = true
-                    '{' -> depth++
-                    '}' -> {
-                        depth--
-                        if (depth == 0) return script.substring(start, i + 1)
-                    }
-                }
+    private const val MIN_REQUEST_GAP_MS = 1500L
+    private val requestMutex = Mutex()
+    private var lastRequestTimeMs = 0L
+
+    private val cacheMutex = Mutex()
+    private val chapterPageCache = object : LinkedHashMap<String, List<String>>(24, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, List<String>>?
+        ): Boolean = size > 20
+    }
+
+    private fun isSecurityCheck(html: String?): Boolean {
+        if (html.isNullOrEmpty()) return false
+        return html.contains("id=\"vb-challenge-form\"") || html.contains("name=\"vb_challenge\"")
+    }
+
+    private suspend fun throttledGet(url: String): Document? {
+        val responseText = requestMutex.withLock {
+            val now = System.currentTimeMillis()
+            val waitMs = MIN_REQUEST_GAP_MS - (now - lastRequestTimeMs)
+            if (waitMs > 0) delay(waitMs)
+            try {
+                app.get(url).text
+            } finally {
+                lastRequestTimeMs = System.currentTimeMillis()
             }
         }
-        return null
+        if (isSecurityCheck(responseText)) return null
+        return Jsoup.parse(responseText, url)
+    }
+
+    private suspend fun getChaptersForPage(pageUrl: String): List<String>? {
+        return cacheMutex.withLock {
+            chapterPageCache[pageUrl]?.let { return@withLock it }
+            val document = throttledGet(pageUrl) ?: return@withLock null
+            val parsed = getChapter(document)
+            if (parsed.isEmpty()) return@withLock null
+            chapterPageCache[pageUrl] = parsed
+            parsed
+        }
     }
 
     private fun coverFromStyle(style: String?): String? {
@@ -131,60 +147,51 @@ object RanobesProvider : MainAPI() {
             if (page <= 1) "$mainUrl/tags/genre/$tag/" else "$mainUrl/tags/genre/$tag/page/$page/"
         }
 
-        val document = app.get(url).document
+        val document = throttledGet(url) ?: return HeadMainPageResponse(url, emptyList())
         return HeadMainPageResponse(url, parseSearchCards(document))
     }
 
     private suspend fun getChapters(document: Document, bookUrl: String): List<ChapterData> {
         val bookId = bookIdRegex.find(bookUrl)?.groupValues?.getOrNull(1)
-        val chapterListUrl = fixUrlNull(
-            document.selectFirst("a.read-continue[rel=index]")?.attr("href")
-                ?: document.selectFirst("a.read-continue:not(.read-go)")?.attr("href")
-                ?: document.selectFirst("a[href*=\"/chapters/\"]:not([href$=\"/first\"])")?.attr("href")
-        )?.takeIf { it.contains("/chapters/") && !it.endsWith("/first") }
+        val rawChapterListUrl = fixUrlNull(document.selectFirst("a.read-continue")?.attr("href"))
             ?: bookId?.let { "$mainUrl/chapters/$it/" }
+        val chapterListUrl = rawChapterListUrl?.let { "${it.removeSuffix("/")}/" }
 
         val firstPageData = chapterListUrl?.let { url ->
             try {
-                parseChaptersData(app.get(url).document)
+                throttledGet(url)?.let { parseChaptersData(it) }
             } catch (_: Throwable) {
                 null
             }
         }
 
         if (firstPageData != null && chapterListUrl != null) {
+            val newestChapters = firstPageData.chapters.reversed().mapIndexedNotNull { index, ch ->
+                val link = fixUrlNull(ch.link) ?: return@mapIndexedNotNull null
+                val title = ch.title?.trim()?.takeIf { it.isNotBlank() }
+                    ?: "Chapter ${index + 1}"
+                newChapterData(title, link)
+            }
+            if (newestChapters.isNotEmpty()) {
+                cacheMutex.withLock {
+                    chapterPageCache[chapterListUrl] = newestChapters.map { it.url }
+                }
+            }
+
             val totalChapters = firstPageData.countAll?.toInt()?.takeIf { it > 0 }
-                ?: firstPageData.chapters.size
+                ?: newestChapters.size
             val limit = firstPageData.limit?.toInt()?.takeIf { it > 0 } ?: 25
+            val olderCount = (totalChapters - newestChapters.size).coerceAtLeast(0)
 
-            if (totalChapters > firstPageData.chapters.size) {
-                return (0 until totalChapters).map { chapterNumber ->
-                    val chapterUrl =
-                        "$chapterListUrl-------$chapterNumber-------$totalChapters-------$limit"
-                    newChapterData("Chapter ${chapterNumber + 1}", chapterUrl)
-                }
-            }
-
-            if (firstPageData.chapters.isNotEmpty()) {
-                return firstPageData.chapters.reversed().mapIndexedNotNull { index, ch ->
-                    val link = fixUrlNull(ch.link) ?: return@mapIndexedNotNull null
-                    val title = ch.title?.trim()?.takeIf { it.isNotBlank() }
-                        ?: "Chapter ${index + 1}"
-                    newChapterData(title, link)
-                }
-            }
-        }
-
-        val fallbackTotal = document.selectFirst("li[title*=\"Glossary\"] span")
-            ?.text()?.let { firstIntRegex.find(it)?.value?.toIntOrNull() } ?: 0
-        if (fallbackTotal > 25 && chapterListUrl != null) {
-            return (0 until fallbackTotal).map { chapterNumber ->
-                val chapterUrl = "$chapterListUrl-------$chapterNumber-------$fallbackTotal"
+            val olderChapters = (0 until olderCount).map { chapterNumber ->
+                val chapterUrl =
+                    "$chapterListUrl-------$chapterNumber-------$totalChapters-------$limit"
                 newChapterData("Chapter ${chapterNumber + 1}", chapterUrl)
             }
+            return olderChapters + newestChapters
         }
 
-        return document.select("ul.chapters-scroll-list li").reversed()
+        val scrollList = document.select("ul.chapters-scroll-list li").reversed()
             .mapIndexedNotNull { index, li ->
                 val name = li.selectFirst("span.title")?.text()?.trim()
                     ?.takeIf { it.isNotBlank() } ?: "Chapter ${index + 1}"
@@ -192,6 +199,20 @@ object RanobesProvider : MainAPI() {
                     ?: return@mapIndexedNotNull null
                 newChapterData(name, url)
             }
+
+        val fallbackTotal = document.selectFirst("li[title*=\"Glossary\"] span")
+            ?.text()?.let { firstIntRegex.find(it)?.value?.toIntOrNull() } ?: 0
+
+        if (fallbackTotal > scrollList.size && chapterListUrl != null) {
+            val olderCount = (fallbackTotal - scrollList.size).coerceAtLeast(0)
+            val olderChapters = (0 until olderCount).map { chapterNumber ->
+                val chapterUrl = "$chapterListUrl-------$chapterNumber-------$fallbackTotal"
+                newChapterData("Chapter ${chapterNumber + 1}", chapterUrl)
+            }
+            return olderChapters + scrollList
+        }
+
+        return scrollList
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -199,12 +220,12 @@ object RanobesProvider : MainAPI() {
         if (trimmed.isBlank()) return emptyList()
         val encoded = URLEncoder.encode(trimmed, "UTF-8").replace("+", "%20")
         val url = "$mainUrl/f/l.title=$encoded/sort=news_read/order=desc"
-        val document = app.get(url).document
+        val document = throttledGet(url) ?: return emptyList()
         return parseSearchCards(document)
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val document = app.get(url).document
+        val document = throttledGet(url) ?: return null
         val name = document.selectFirst("h1.title")?.clone()?.apply {
             select(".subtitle, [hidden]").remove()
         }?.text()?.trim()?.takeIf { it.isNotBlank() }
@@ -282,7 +303,16 @@ object RanobesProvider : MainAPI() {
         val ajaxUrl =
             "$mainUrl/engine/ajax/controller.php?mod=comments&cstart=$page&news_id=$id&skin=Dark"
 
-        val res = app.get(ajaxUrl).parsedSafe<RanobesCommentsResponse>()
+        val res = requestMutex.withLock {
+            val now = System.currentTimeMillis()
+            val waitMs = MIN_REQUEST_GAP_MS - (now - lastRequestTimeMs)
+            if (waitMs > 0) delay(waitMs)
+            try {
+                app.get(ajaxUrl).parsedSafe<RanobesCommentsResponse>()
+            } finally {
+                lastRequestTimeMs = System.currentTimeMillis()
+            }
+        }
         val htmlContent = res?.comments ?: return emptyList()
         val document = Jsoup.parse(htmlContent)
 
@@ -320,7 +350,8 @@ object RanobesProvider : MainAPI() {
         }
 
         for (scriptEl in document.select("script:containsData(window.__DATA__)")) {
-            val jsonString = extractWindowDataJson(scriptEl.data()) ?: continue
+            val match = windowDataRegex.find(scriptEl.data()) ?: continue
+            val jsonString = match.groupValues[1].trim()
             try {
                 return parseJson<Root>(jsonString)
             } catch (_: Throwable) {
@@ -372,17 +403,15 @@ object RanobesProvider : MainAPI() {
             ) ?: return null
 
             val pageUrl = if (page <= 1) "$baseUrl/" else "$baseUrl/page/$page/"
-            val document = app.get(pageUrl).document
-            val chaptersInPage = getChapter(document)
-
+            val chaptersInPage = getChaptersForPage(pageUrl) ?: return null
             chaptersInPage.getOrNull(index) ?: return null
         }
 
-        val dc = app.get(targetUrl).document
+        val dc = throttledGet(targetUrl) ?: return null
         val titleEl = dc.selectFirst("#dle-content > article > div.block.story.shortstory > h1")
             ?: dc.selectFirst("h1.title")
         val title = titleEl?.clone()?.apply {
-            select(".subtitle, [hidden], span.grey, .category").remove()
+            select(".subtitle, [hidden], span.grey").remove()
         }?.outerHtml() ?: ""
 
         val content = (dc.selectFirst("#arrticle") ?: dc.selectFirst("div.text"))?.clone()
