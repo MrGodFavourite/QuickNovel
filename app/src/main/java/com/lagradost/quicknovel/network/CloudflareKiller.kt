@@ -8,18 +8,16 @@ import com.lagradost.quicknovel.USER_AGENT
 import com.lagradost.quicknovel.network.utils.CookiesUtils.clearCookiesForHost
 import com.lagradost.quicknovel.network.utils.CookiesUtils.getAllCookiesForUrl
 import com.lagradost.quicknovel.network.utils.CookiesUtils.toCookieString
-import com.lagradost.quicknovel.network.utils.HostSession
-import com.lagradost.quicknovel.util.CommonHeaders
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.*
-import org.jsoup.Jsoup
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Interceptor designed to bypass Cloudflare and Turnstile protections.
- * It detects challenges and uses a hidden WebView to solve them and capture the resulting session (cookies + headers).
+ * Interceptor designed to bypass Cloudflare, Turnstile, and custom anti-bot/captcha protections.
+ * Uses a hidden WebView for automatic Cloudflare challenges and falls back to an interactive
+ * WebView dialog for custom captchas or challenges requiring user interaction.
  */
 @AnyThread
 class CloudflareKiller : Interceptor {
@@ -28,91 +26,125 @@ class CloudflareKiller : Interceptor {
         private val mutex = Mutex() // Ensures only one bypass runs at a time
     }
 
-    /** In-memory cache for cookies and headers associated with each host*/
-    val savedSessions = ConcurrentHashMap<String, HostSession>()
-
-    private fun getSession(host: String, url: String): HostSession {
-        return savedSessions[host] ?: HostSession(
-            getAllCookiesForUrl(url),
-            WebViewResolver.capturedHeaders[host] ?: emptyMap()
-        )
+    /*//this is used to testing
+    init {
+        CookieManager.getInstance().removeAllCookies(null)
     }
+    */
+    /** In-memory cache for cookies associated with each host*/
+    val savedCookies = ConcurrentHashMap<String, Map<String, String>>()
 
     override fun intercept(chain: Interceptor.Chain): Response = runBlocking {
         val request = chain.request()
         val url = request.url.toString()
         val host = request.url.host
 
-        val selectorToWait = request.header(CommonHeaders.cloudflareKillerWaitSelectorHeader)
-        val scriptToWait = request.header(CommonHeaders.cloudflareKillerWaitScriptHeader)
-        
-        val session = getSession(host, url)
-        var initialCookies = session.cookies
-        var initialHeaders = session.headers
+        // If we already have saved session cookies or Cloudflare clearance cookies, use them
+        val initialCookies = savedCookies[host] ?: getAllCookiesForUrl(url)
+        if (savedCookies.containsKey(host) || initialCookies.containsKey("cf_clearance")) {
+            val response = proceed(request, initialCookies)
+            if (!looksLikeChallenge(response)) return@runBlocking response
 
-        val cleanRequest = request.newBuilder()
-            .removeHeader(CommonHeaders.cloudflareKillerWaitSelectorHeader)
-            .removeHeader(CommonHeaders.cloudflareKillerWaitScriptHeader)
-            .build()
-
-
-        runCatching {
-            val response = proceed(cleanRequest, initialCookies, initialHeaders)
-            if (!looksLikeCloudflareChallenge(response, selectorToWait)) return@runBlocking response
+            // If the saved cookies still trigger a challenge, they are expired/invalid
             response.close()
+            clearCookiesForHost(request.url)
+            savedCookies.remove(host)
         }
 
-        clearCookiesForHost(request.url)
-        savedSessions.remove(host)
+        // Try the request normally. Only invoke WebView bypass when
+        // the response actually looks like a Cloudflare or custom captcha challenge
+        val initialResponse = chain.proceed(request)
+        val isCustomCaptcha = looksLikeCustomCaptcha(initialResponse)
+        val isCloudflare = !isCustomCaptcha && looksLikeCloudflareChallenge(initialResponse)
+        if (!isCustomCaptcha && !isCloudflare) return@runBlocking initialResponse
+        initialResponse.close()
 
         // Bypass needed. Locked section to prevent multiple WebViews from opening
         mutex.withLock {
-            val lockedSession = getSession(host, url)
-            initialCookies = lockedSession.cookies
-            initialHeaders = lockedSession.headers
+            val currentCookies = savedCookies[host] ?: getAllCookiesForUrl(url)
+            if (savedCookies.containsKey(host) || currentCookies.containsKey("cf_clearance")) {
+                val response = proceed(request, currentCookies)
+                if (!looksLikeChallenge(response)) return@runBlocking response
 
-            if (!initialCookies.isEmpty()) {
-                runCatching {
-                    val response = proceed(cleanRequest, initialCookies, initialHeaders)
-                    if (!looksLikeCloudflareChallenge(response, selectorToWait)) return@runBlocking response
-                    response.close()
-                }
+                response.close()
                 clearCookiesForHost(request.url)
-                savedSessions.remove(host)
+                savedCookies.remove(host)
             }
 
-            Log.d(TAG, "Resolving Cloudflare for $host...")
-            return@runBlocking bypassCloudflare(cleanRequest, selectorToWait, scriptToWait)
+            if (isCloudflare) {
+                Log.d(TAG, "Resolving Cloudflare for $host...")
+                val bypassResponse = bypassCloudflare(request)
+
+                if (bypassResponse != null) {
+                    if (!looksLikeChallenge(bypassResponse)) {
+                        Log.d(TAG, "Succeeded bypassing cloudflare: ${request.url}")
+                        return@runBlocking bypassResponse
+                    }
+                    bypassResponse.close()
+                }
+            }
+
+            Log.d(TAG, "Resolving interactive challenge for $host...")
+            val interactiveResponse = bypassInteractively(request)
+            if (interactiveResponse != null) {
+                if (!looksLikeChallenge(interactiveResponse)) {
+                    Log.d(TAG, "Succeeded bypassing interactive challenge: ${request.url}")
+                    return@runBlocking interactiveResponse
+                }
+                interactiveResponse.close()
+            }
         }
+
+        return@runBlocking chain.proceed(request)
     }
 
-    private fun looksLikeCloudflareChallenge(response: Response, selectorToWait: String? = null): Boolean {
+    private fun looksLikeChallenge(response: Response): Boolean {
+        return looksLikeCloudflareChallenge(response) || looksLikeCustomCaptcha(response)
+    }
+
+    private fun looksLikeCustomCaptcha(response: Response): Boolean {
+        val bodySample = runCatching {
+            response.peekBody(1024 * 16).string().lowercase()
+        }.getOrDefault("")
+        return containsCustomCaptchaMarker(bodySample)
+    }
+
+    private fun containsCustomCaptchaMarker(lowerHtml: String): Boolean {
+        return lowerHtml.contains("id=\"vb-challenge-form\"") ||
+                lowerHtml.contains("id='vb-challenge-form'") ||
+                lowerHtml.contains("name=\"vb_challenge\"") ||
+                lowerHtml.contains("name='vb_challenge'")
+    }
+
+    private fun isChallengeHtml(html: String): Boolean {
+        val lower = html.lowercase()
+        return containsCustomCaptchaMarker(lower) ||
+                lower.contains("cf-browser-verification") ||
+                lower.contains("checking your browser") ||
+                lower.contains("just a moment") ||
+                lower.contains("cf-challenge-running") ||
+                lower.contains("id=\"challenge-form\"") ||
+                lower.contains("id='challenge-form'") ||
+                lower.contains("one moment...") ||
+                lower.contains("un momento…")
+    }
+
+    private fun looksLikeCloudflareChallenge(response: Response): Boolean {
         val hasCloudflareHeaders =
             response.header("cf-ray") != null ||
                     response.header("server")?.contains("cloudflare", ignoreCase = true) == true
 
-        var bodySample = runCatching {
-            response.peekBody(1024 * 10).string()
-        }.getOrDefault("").lowercase()
+        // Read a small sample of the body to check for challenge scripts.
+        val bodySample = runCatching {
+            response.peekBody(1024 * 10).string().lowercase()
+        }.getOrDefault("")
 
         val isChallengeBody = bodySample.contains("cf-browser-verification") ||
                 bodySample.contains("checking your browser") ||
                 bodySample.contains("just a moment") ||
                 bodySample.contains("/cdn-cgi/") ||
-                bodySample.contains("loading...") ||
-                bodySample.contains("one moment...")
-
-        if (!selectorToWait.isNullOrBlank()) {
-            bodySample = runCatching {
-                response.peekBody(1024 * 500).string()
-            }.getOrDefault("")
-
-            val isFound = runCatching {
-                val doc = Jsoup.parse(bodySample)
-                doc.selectFirst(selectorToWait) != null
-            }.getOrDefault(false)
-            return !isFound
-        }
+                bodySample.contains("one moment...") ||
+                bodySample.contains("un momento…")
 
         if (response.code in listOf(403, 429, 503)) {
             if (hasCloudflareHeaders || isChallengeBody) return true
@@ -125,39 +157,53 @@ class CloudflareKiller : Interceptor {
     }
 
     /**
-     * Reconstructs the request to mirror a real browser's identity using cached or captured headers
+     * Reconstructs the request to mirror a real browser's identity
+     * This clones the WebView's header order and Client Hints to bypass bot detection
      */
-    private suspend fun proceed(
-        request: Request,
-        cookiesMap: Map<String, String>,
-        headersMap: Map<String, String> = emptyMap()
-    ): Response {
+    private suspend fun proceed(request: Request, cookiesMap: Map<String, String>): Response {
         val host = request.url.host
+        val ua = WebViewResolver.webViewUserAgent
+                ?: WebViewResolver.getWebViewUserAgent()
+                ?: USER_AGENT
+        val captured = WebViewResolver.capturedHeaders[host] ?: emptyMap()
 
         val builder = Headers.Builder()
-
         builder.add("Host", host)
-
-        //Add each header
-        if (headersMap.isNotEmpty()) {
-            headersMap.forEach { (k, v) ->
-                if (!k.equals("Host", ignoreCase = true) && !k.equals("Cookie", ignoreCase = true)) {
-                    builder.add(k, v)
-                }
-            }
-        } else {
-            builder.add("User-Agent", USER_AGENT)
-            builder.add("Origin", "${request.url.scheme}://${request.url.host}")
-            builder.add("Referer", "${request.url.scheme}://${request.url.host}/")
+        captured.filter { it.key.lowercase().startsWith("sec-ch-ua") }.forEach { (k, v) ->
+            val masked = v.replace(", \"Android WebView\";v=\"150\"", "")
+                .replace("Android WebView", "Chromium")
+            builder.add(k, masked)
         }
+        builder.add("User-Agent", ua)
+        builder.add(
+            "Accept",
+            captured["Accept"]
+                ?: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        )
+        builder.add("Origin", "${request.url.scheme}://${request.url.host}")
 
-        if (cookiesMap.isNotEmpty()) {
-            builder.add("Cookie", cookiesMap.toCookieString())
+        captured.filter { it.key.lowercase().startsWith("sec-fetch-") }.forEach { (k, v) ->
+            builder.add(k, v)
+        }
+        val referer = request.header("Referer") ?: captured["Referer"]
+        ?: "${request.url.scheme}://${request.url.host}/"
+        builder.add("Referer", referer)
+        builder.add("Accept-Language", captured["Accept-Language"] ?: "en-US,en;q=0.9")
+
+        val finalCookies = cookiesMap + request.headers.values("Cookie").associate {
+            val split = it.split("=", limit = 2)
+            (split.getOrNull(0)?.trim() ?: "") to (split.getOrNull(1)?.trim() ?: "")
+        }.filter { it.key.isNotBlank() && it.value.isNotBlank() }
+
+        if (finalCookies.isNotEmpty()) {
+            builder.add("Cookie", finalCookies.toCookieString())
         }
 
         val usedKeys = builder.build().names()
         request.headers.forEach { (k, v) ->
-            if (!usedKeys.contains(k) && !k.equals("Cookie", ignoreCase = true)) {
+            if (!usedKeys.contains(k) //&&
+            //!k.equals(DefaultImagesHeaders.useCloudflareKillerHeader.first, true) &&
+            /*!k.equals(DefaultImagesHeaders.useIgnore500Header.first, true)*/) {
                 builder.add(k, v)
             }
         }
@@ -169,32 +215,56 @@ class CloudflareKiller : Interceptor {
         ).await()
     }
 
-    /** Invokes the WebView to solve the challenge and caches both cookies and headers in HostSession*/
-    private suspend fun bypassCloudflare(
-        request: Request,
-        selectorToFinish: String? = null,
-        scriptToFinish: String? = null
-    ): Response {
+    /** Invokes the hidden WebView to solve the Cloudflare challenge and extract new cookies */
+    private suspend fun bypassCloudflare(request: Request): Response? {
         val url = request.url.toString()
         val host = request.url.host
 
         Log.d(TAG, "Loading webview to solve cloudflare for ${request.url}")
-        val resolvedRequest = WebViewResolver(
-            selectorToFinish = selectorToFinish,
-            scriptToFinish = scriptToFinish
-        ).getWellFormedRequest(
-            request
+        WebViewResolver(
+            // Never exit based on url
+            interceptUrl = null,
+            // Cloudflare needs default user agent
+            userAgent = null,
+            // Cannot use okhttp (i think intercepting cookies fails which causes the issues)
+            useOkhttp = false,
+        ).resolveUsingWebView(
+            url
         ) {
             /**
              * Returns true if the cf cookies were successfully fetched from the CookieManager
              * */
-            getAllCookiesForUrl(request.url.toString()).containsKey("cf_clearance")
+            getAllCookiesForUrl(it.url.toString()).containsKey("cf_clearance")
         }
 
         val cookies = getAllCookiesForUrl(url)
-        val headers = WebViewResolver.capturedHeaders[host] ?: emptyMap()
-        savedSessions[host] = HostSession(cookies, headers)
+        if (!cookies.containsKey("cf_clearance")) return null
+        savedCookies[host] = cookies
+        return proceed(request, cookies)
+    }
 
-        return app.baseClient.newCall(resolvedRequest).await()
+    /** Opens an interactive WebView dialog for custom captchas or unsolvable Turnstile challenges */
+    private suspend fun bypassInteractively(request: Request): Response? {
+        val url = request.url.toString()
+        val host = request.url.host
+
+        Log.d(TAG, "Opening interactive webview for ${request.url}")
+        val solved = WebViewResolver(
+            interceptUrl = null,
+            userAgent = null,
+            useOkhttp = false,
+        ).resolveInteractively(
+            url = url,
+            referer = request.header("Referer"),
+        ) { html, _ ->
+            html.isNotBlank() && !isChallengeHtml(html)
+        }
+
+        if (!solved) return null
+        val cookies = getAllCookiesForUrl(url)
+        if (cookies.isNotEmpty()) {
+            savedCookies[host] = cookies
+        }
+        return proceed(request, cookies)
     }
 }

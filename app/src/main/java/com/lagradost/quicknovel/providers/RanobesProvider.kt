@@ -4,9 +4,6 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.quicknovel.*
 import com.lagradost.quicknovel.util.AppUtils.parseJson
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
@@ -65,48 +62,6 @@ object RanobesProvider : MainAPI() {
     private val windowDataRegex =
         Regex("""window\.__DATA__\s*=\s*(\{.*\})""", RegexOption.DOT_MATCHES_ALL)
 
-    private const val MIN_REQUEST_GAP_MS = 1500L
-    private val requestMutex = Mutex()
-    private var lastRequestTimeMs = 0L
-
-    private val cacheMutex = Mutex()
-    private val chapterPageCache = object : LinkedHashMap<String, List<String>>(24, 0.75f, true) {
-        override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<String, List<String>>?
-        ): Boolean = size > 20
-    }
-
-    private fun isSecurityCheck(html: String?): Boolean {
-        if (html.isNullOrEmpty()) return false
-        return html.contains("id=\"vb-challenge-form\"") || html.contains("name=\"vb_challenge\"")
-    }
-
-    private suspend fun throttledGet(url: String): Document? {
-        val responseText = requestMutex.withLock {
-            val now = System.currentTimeMillis()
-            val waitMs = MIN_REQUEST_GAP_MS - (now - lastRequestTimeMs)
-            if (waitMs > 0) delay(waitMs)
-            try {
-                app.get(url).text
-            } finally {
-                lastRequestTimeMs = System.currentTimeMillis()
-            }
-        }
-        if (isSecurityCheck(responseText)) return null
-        return Jsoup.parse(responseText, url)
-    }
-
-    private suspend fun getChaptersForPage(pageUrl: String): List<String>? {
-        return cacheMutex.withLock {
-            chapterPageCache[pageUrl]?.let { return@withLock it }
-            val document = throttledGet(pageUrl) ?: return@withLock null
-            val parsed = getChapter(document)
-            if (parsed.isEmpty()) return@withLock null
-            chapterPageCache[pageUrl] = parsed
-            parsed
-        }
-    }
-
     private fun coverFromStyle(style: String?): String? {
         if (style.isNullOrBlank()) return null
         val match = coverUrlRegex.find(style) ?: return null
@@ -147,19 +102,21 @@ object RanobesProvider : MainAPI() {
             if (page <= 1) "$mainUrl/tags/genre/$tag/" else "$mainUrl/tags/genre/$tag/page/$page/"
         }
 
-        val document = throttledGet(url) ?: return HeadMainPageResponse(url, emptyList())
+        val document = app.get(url).document
         return HeadMainPageResponse(url, parseSearchCards(document))
     }
 
     private suspend fun getChapters(document: Document, bookUrl: String): List<ChapterData> {
         val bookId = bookIdRegex.find(bookUrl)?.groupValues?.getOrNull(1)
-        val rawChapterListUrl = fixUrlNull(document.selectFirst("a.read-continue")?.attr("href"))
-            ?: bookId?.let { "$mainUrl/chapters/$it/" }
+        val rawChapterListUrl =
+            fixUrlNull(document.selectFirst("a.read-continue[rel=index]")?.attr("href"))
+                ?: fixUrlNull(document.selectFirst("a.read-continue[href*=/chapters/]")?.attr("href"))
+                ?: bookId?.let { "$mainUrl/chapters/$it/" }
         val chapterListUrl = rawChapterListUrl?.let { "${it.removeSuffix("/")}/" }
 
         val firstPageData = chapterListUrl?.let { url ->
             try {
-                throttledGet(url)?.let { parseChaptersData(it) }
+                parseChaptersData(app.get(url).document)
             } catch (_: Throwable) {
                 null
             }
@@ -171,11 +128,6 @@ object RanobesProvider : MainAPI() {
                 val title = ch.title?.trim()?.takeIf { it.isNotBlank() }
                     ?: "Chapter ${index + 1}"
                 newChapterData(title, link)
-            }
-            if (newestChapters.isNotEmpty()) {
-                cacheMutex.withLock {
-                    chapterPageCache[chapterListUrl] = newestChapters.map { it.url }
-                }
             }
 
             val totalChapters = firstPageData.countAll?.toInt()?.takeIf { it > 0 }
@@ -220,12 +172,12 @@ object RanobesProvider : MainAPI() {
         if (trimmed.isBlank()) return emptyList()
         val encoded = URLEncoder.encode(trimmed, "UTF-8").replace("+", "%20")
         val url = "$mainUrl/f/l.title=$encoded/sort=news_read/order=desc"
-        val document = throttledGet(url) ?: return emptyList()
+        val document = app.get(url).document
         return parseSearchCards(document)
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val document = throttledGet(url) ?: return null
+        val document = app.get(url).document
         val name = document.selectFirst("h1.title")?.clone()?.apply {
             select(".subtitle, [hidden]").remove()
         }?.text()?.trim()?.takeIf { it.isNotBlank() }
@@ -303,16 +255,7 @@ object RanobesProvider : MainAPI() {
         val ajaxUrl =
             "$mainUrl/engine/ajax/controller.php?mod=comments&cstart=$page&news_id=$id&skin=Dark"
 
-        val res = requestMutex.withLock {
-            val now = System.currentTimeMillis()
-            val waitMs = MIN_REQUEST_GAP_MS - (now - lastRequestTimeMs)
-            if (waitMs > 0) delay(waitMs)
-            try {
-                app.get(ajaxUrl).parsedSafe<RanobesCommentsResponse>()
-            } finally {
-                lastRequestTimeMs = System.currentTimeMillis()
-            }
-        }
+        val res = app.get(ajaxUrl).parsedSafe<RanobesCommentsResponse>()
         val htmlContent = res?.comments ?: return emptyList()
         val document = Jsoup.parse(htmlContent)
 
@@ -403,11 +346,11 @@ object RanobesProvider : MainAPI() {
             ) ?: return null
 
             val pageUrl = if (page <= 1) "$baseUrl/" else "$baseUrl/page/$page/"
-            val chaptersInPage = getChaptersForPage(pageUrl) ?: return null
+            val chaptersInPage = getChapter(app.get(pageUrl).document)
             chaptersInPage.getOrNull(index) ?: return null
         }
 
-        val dc = throttledGet(targetUrl) ?: return null
+        val dc = app.get(targetUrl).document
         val titleEl = dc.selectFirst("#dle-content > article > div.block.story.shortstory > h1")
             ?: dc.selectFirst("h1.title")
         val title = titleEl?.clone()?.apply {
