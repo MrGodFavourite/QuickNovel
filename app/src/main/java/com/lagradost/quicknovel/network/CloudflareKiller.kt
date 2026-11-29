@@ -1,8 +1,10 @@
 package com.lagradost.quicknovel.network
 
 import android.util.Log
+import android.webkit.WebSettings
 import androidx.annotation.AnyThread
 import com.lagradost.nicehttp.Requests.Companion.await
+import com.lagradost.quicknovel.BaseApplication
 import com.lagradost.quicknovel.MainActivity.Companion.app
 import com.lagradost.quicknovel.USER_AGENT
 import com.lagradost.quicknovel.network.utils.CookiesUtils.clearCookiesForHost
@@ -157,7 +159,9 @@ class CloudflareKiller : Interceptor {
      */
     private suspend fun proceed(request: Request, cookiesMap: Map<String, String>): Response {
         val host = request.url.host
-        val ua = WebViewResolver.webViewUserAgent ?: USER_AGENT
+        val ua = CaptchaWebViewDialog.lastUserAgent
+            ?: runCatching { BaseApplication.context?.let { WebSettings.getDefaultUserAgent(it) } }.getOrNull()
+            ?: USER_AGENT
         val captured = WebViewResolver.capturedHeaders[host] ?: emptyMap()
 
         val builder = Headers.Builder()

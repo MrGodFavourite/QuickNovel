@@ -31,6 +31,9 @@ import kotlin.time.Duration.Companion.seconds
  * security check or interactive Cloudflare Turnstile).
  */
 object CaptchaWebViewDialog {
+    @Volatile
+    var lastUserAgent: String? = null
+
     private val blockedTrackerHosts = setOf(
         "google-analytics.com",
         "googletagmanager.com",
@@ -154,7 +157,7 @@ object CaptchaWebViewDialog {
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = true
 
-                    WebViewResolver.webViewUserAgent = settings.userAgentString
+                    lastUserAgent = settings.userAgentString
                     if (userAgent != null) {
                         settings.userAgentString = userAgent
                     }
