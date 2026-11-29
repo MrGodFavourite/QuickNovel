@@ -249,11 +249,7 @@ class CloudflareKiller : Interceptor {
         val host = request.url.host
 
         Log.d(TAG, "Opening interactive webview for ${request.url}")
-        val solved = WebViewResolver(
-            interceptUrl = null,
-            userAgent = null,
-            useOkhttp = false,
-        ).resolveInteractively(
+        val solved = CaptchaWebViewDialog.resolve(
             url = url,
             referer = request.header("Referer"),
         ) { html, _ ->
