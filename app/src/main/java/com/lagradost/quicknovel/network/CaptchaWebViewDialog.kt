@@ -197,7 +197,7 @@ object CaptchaWebViewDialog {
 
                     override fun onPageFinished(view: WebView?, finishUrl: String?) {
                         super.onPageFinished(view, finishUrl)
-                        if (finishUrl == null) return
+                        if (finishUrl.isNullOrBlank() || finishUrl == "about:blank") return
                         view?.evaluateJavascript(
                             "(function(){try{NativeCaptcha.onPageLoaded(document.documentElement.outerHTML,window.location.href);}catch(e){}})();",
                             null

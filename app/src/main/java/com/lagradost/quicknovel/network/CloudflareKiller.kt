@@ -26,12 +26,7 @@ class CloudflareKiller : Interceptor {
         private val mutex = Mutex() // Ensures only one bypass runs at a time
     }
 
-    /*//this is used to testing
-    init {
-        CookieManager.getInstance().removeAllCookies(null)
-    }
-    */
-    /** In-memory cache for cookies associated with each host*/
+    /** In-memory cache for cookies associated with each host */
     val savedCookies = ConcurrentHashMap<String, Map<String, String>>()
 
     override fun intercept(chain: Interceptor.Chain): Response = runBlocking {
@@ -162,9 +157,7 @@ class CloudflareKiller : Interceptor {
      */
     private suspend fun proceed(request: Request, cookiesMap: Map<String, String>): Response {
         val host = request.url.host
-        val ua = WebViewResolver.webViewUserAgent
-                ?: WebViewResolver.getWebViewUserAgent()
-                ?: USER_AGENT
+        val ua = WebViewResolver.webViewUserAgent ?: USER_AGENT
         val captured = WebViewResolver.capturedHeaders[host] ?: emptyMap()
 
         val builder = Headers.Builder()
@@ -201,9 +194,7 @@ class CloudflareKiller : Interceptor {
 
         val usedKeys = builder.build().names()
         request.headers.forEach { (k, v) ->
-            if (!usedKeys.contains(k) //&&
-            //!k.equals(DefaultImagesHeaders.useCloudflareKillerHeader.first, true) &&
-            /*!k.equals(DefaultImagesHeaders.useIgnore500Header.first, true)*/) {
+            if (!usedKeys.contains(k)) {
                 builder.add(k, v)
             }
         }
@@ -222,18 +213,12 @@ class CloudflareKiller : Interceptor {
 
         Log.d(TAG, "Loading webview to solve cloudflare for ${request.url}")
         WebViewResolver(
-            // Never exit based on url
             interceptUrl = null,
-            // Cloudflare needs default user agent
             userAgent = null,
-            // Cannot use okhttp (i think intercepting cookies fails which causes the issues)
             useOkhttp = false,
         ).resolveUsingWebView(
-            url
+            request
         ) {
-            /**
-             * Returns true if the cf cookies were successfully fetched from the CookieManager
-             * */
             getAllCookiesForUrl(it.url.toString()).containsKey("cf_clearance")
         }
 
@@ -252,8 +237,8 @@ class CloudflareKiller : Interceptor {
         val solved = CaptchaWebViewDialog.resolve(
             url = url,
             referer = request.header("Referer"),
-        ) { html, _ ->
-            html.isNotBlank() && !isChallengeHtml(html)
+        ) { html, pageUrl ->
+            pageUrl.startsWith("http") && html.length > 500 && !isChallengeHtml(html)
         }
 
         if (!solved) return null
