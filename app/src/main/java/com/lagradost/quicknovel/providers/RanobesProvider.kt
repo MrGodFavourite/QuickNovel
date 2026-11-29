@@ -59,7 +59,37 @@ object RanobesProvider : MainAPI() {
     private val coverUrlRegex = Regex("""url\(\s*['"]?([^'")\s]+)""")
     private val bookIdRegex = Regex("""/novels/(\d+)""")
     private val firstIntRegex = Regex("""\d+""")
-    private val windowDataRegex = Regex("""window\.__DATA__\s*=\s*(\{.*\})""", RegexOption.DOT_MATCHES_ALL)
+    private val windowDataPrefixRegex = Regex("""window\.__DATA__\s*=\s*\{""")
+
+    private fun extractWindowDataJson(script: String): String? {
+        val marker = windowDataPrefixRegex.find(script) ?: return null
+        val start = marker.range.last
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until script.length) {
+            val c = script[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) return script.substring(start, i + 1)
+                    }
+                }
+            }
+        }
+        return null
+    }
 
     private fun coverFromStyle(style: String?): String? {
         if (style.isNullOrBlank()) return null
@@ -107,7 +137,11 @@ object RanobesProvider : MainAPI() {
 
     private suspend fun getChapters(document: Document, bookUrl: String): List<ChapterData> {
         val bookId = bookIdRegex.find(bookUrl)?.groupValues?.getOrNull(1)
-        val chapterListUrl = fixUrlNull(document.selectFirst("a.read-continue")?.attr("href"))
+        val chapterListUrl = fixUrlNull(
+            document.selectFirst("a.read-continue[rel=index]")?.attr("href")
+                ?: document.selectFirst("a.read-continue:not(.read-go)")?.attr("href")
+                ?: document.selectFirst("a[href*=\"/chapters/\"]:not([href$=\"/first\"])")?.attr("href")
+        )?.takeIf { it.contains("/chapters/") && !it.endsWith("/first") }
             ?: bookId?.let { "$mainUrl/chapters/$it/" }
 
         val firstPageData = chapterListUrl?.let { url ->
@@ -286,8 +320,7 @@ object RanobesProvider : MainAPI() {
         }
 
         for (scriptEl in document.select("script:containsData(window.__DATA__)")) {
-            val match = windowDataRegex.find(scriptEl.data()) ?: continue
-            val jsonString = match.groupValues[1].trim()
+            val jsonString = extractWindowDataJson(scriptEl.data()) ?: continue
             try {
                 return parseJson<Root>(jsonString)
             } catch (_: Throwable) {
@@ -349,7 +382,7 @@ object RanobesProvider : MainAPI() {
         val titleEl = dc.selectFirst("#dle-content > article > div.block.story.shortstory > h1")
             ?: dc.selectFirst("h1.title")
         val title = titleEl?.clone()?.apply {
-            select(".subtitle, [hidden], span.grey").remove()
+            select(".subtitle, [hidden], span.grey, .category").remove()
         }?.outerHtml() ?: ""
 
         val content = (dc.selectFirst("#arrticle") ?: dc.selectFirst("div.text"))?.clone()
