@@ -17,10 +17,12 @@ import kotlin.coroutines.cancellation.CancellationException
  * `<chapter list url>-------<index>-------<total>`) and [loadHtml] looks the real chapter up in
  * the site's chapter list page when it is opened. That keeps opening a novel to a single request.
  *
- * The chapter list pages (`/chapters/<id>/page/N/`) embed a JSON block with `count_all` (the real
- * number of chapters), `limit` (rows per page, 25) and the rows of that page, NEWEST first. The
- * chapter count shown on the novel page can differ from `count_all`, so a chapter is located from
- * the `count_all` of the list itself, never from the novel page.
+ * The chapter list pages (`/chapters/<id>/page/N/`) embed a JSON block (`pages_count`, `count_all`,
+ * `limit` and the rows of that page, newest first). Page 1 holds the newest chapters, the last page
+ * the oldest, and the pages in between hold a fixed number of rows each. WHICH page is the short
+ * one differs (page 1 can hold only "what is left", and the page size is not always `limit`), so the
+ * layout is measured from the pages themselves (first, second and last) instead of being assumed,
+ * and a chapter is located by counting from the oldest end.
  *
  * Requests go through `app`, which uses the CloudflareKiller interceptor (usesCloudFlareKiller):
  * Cloudflare and Ranobes' own "security check" captcha are solved there, in a WebView. No custom
@@ -90,10 +92,15 @@ object RanobesProvider : MainAPI() {
     private val bookIdRegex = Regex("""/novels/(\d+)""")
 
     /**
-     * One page of the chapter list: its chapter links NEWEST first (as the site sends them), the
-     * number of chapters of the whole novel (`count_all`, null if missing) and the rows per page.
+     * One page of the chapter list: its chapter links OLDEST first, plus what the page says about
+     * the whole list: number of pages, number of chapters and rows per page (null if missing).
      */
-    private class ChapterListPage(val links: List<String>, val count: Int?, val limit: Int?)
+    private class ChapterListPage(
+        val links: List<String>,
+        val pagesCount: Int?,
+        val count: Int?,
+        val limit: Int?
+    )
 
     /** page url -> (fetched at, page), most recently used pages only. */
     private val listPageCache: MutableMap<String, Pair<Long, ChapterListPage>> =
@@ -328,7 +335,8 @@ object RanobesProvider : MainAPI() {
         return try {
             val root = parseJson<Root>(json)
             ChapterListPage(
-                links = root.chapters.mapNotNull { it.link },
+                links = root.chapters.mapNotNull { it.link }.reversed(),
+                pagesCount = root.pagesCount?.takeIf { it > 0 },
                 count = root.countAll?.takeIf { it > 0 },
                 limit = root.limit?.takeIf { it > 0 }
             )
@@ -352,29 +360,32 @@ object RanobesProvider : MainAPI() {
     }
 
     /**
-     * Url of chapter [index] (0 = oldest). Counted from the newest end with the list's own
-     * `count_all`; every fetched page has to agree on that count, otherwise a chapter was published
-     * in between and the position is worked out again from a fresh first page.
+     * Url of chapter [index] (0 = oldest), counted from the oldest end with the real layout:
+     * the last page holds the oldest chapters (however many rows it has), every page in between has
+     * as many rows as page 2, and page 1 holds the rest. Works whether the short page is the first
+     * or the last one.
      */
     private suspend fun resolveChapterUrl(listUrl: String, index: Int, fallbackTotal: Int): String? {
-        repeat(3) { attempt ->
-            val newest = getListPage(listUrl, 1)
-            val count = newest.count ?: fallbackTotal
-            if (index !in 0 until count) return null
-            val limit = newest.limit ?: ITEMS_PER_PAGE
+        if (index < 0) return null
+        val first = getListPage(listUrl, 1)
+        val limit = first.limit ?: ITEMS_PER_PAGE
+        val pages = (first.pagesCount
+            ?: first.count?.let { (it + limit - 1) / limit }
+            ?: ((fallbackTotal + limit - 1) / limit)).coerceAtLeast(1)
+        if (pages == 1) return first.links.getOrNull(index)
 
-            val fromNewest = count - 1 - index
-            val page = fromNewest / limit + 1
-            val position = fromNewest % limit
+        val oldest = getListPage(listUrl, pages).links
+        if (index < oldest.size) return oldest[index]
 
-            val data = if (page == 1) newest else getListPage(listUrl, page)
-            if (data.count == null || data.count == count || attempt == 2) {
-                return data.links.getOrNull(position)
-            }
-            // The count changed between the first page and this one: forget the first page, retry.
-            listPageCache.remove("$listUrl/")
-        }
-        return null
+        // Rows of a page between the first and the last one (measured on page 2).
+        val perPage = (if (pages >= 3) getListPage(listUrl, 2).links.size else 0)
+            .takeIf { it > 0 } ?: limit
+
+        val fromOldest = index - oldest.size
+        // block 0 = the page just before the last one; the first page ends the list
+        val block = (fromOldest / perPage).coerceAtMost(pages - 2)
+        val page = pages - 1 - block
+        return getListPage(listUrl, page).links.getOrNull(fromOldest - block * perPage)
     }
 
     /** The h1 also holds a link to the novel now, so only its own text is the chapter title. */
@@ -414,6 +425,8 @@ object RanobesProvider : MainAPI() {
     data class Root(
         @JsonProperty("chapters")
         val chapters: List<Chapter> = emptyList(),
+        @JsonProperty("pages_count")
+        val pagesCount: Int? = null,
         @JsonProperty("count_all")
         val countAll: Int? = null,
         @JsonProperty("limit")
