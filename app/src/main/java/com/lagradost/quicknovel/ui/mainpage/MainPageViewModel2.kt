@@ -55,7 +55,6 @@ data class FilterState(
     val error: Throwable? = null,
     val url: String = "",
     val query: FilterQuery = FilterQuery(),
-    val endReached: Boolean = false,
 )
 
 @Immutable
@@ -183,9 +182,7 @@ class MainPageViewModel2(
                             error = null,
                             items = newList,
                             query = from.copy(page = nextPage),
-                            url = response.url,
-                            // nothing new came back: the end of the list, stop asking for more
-                            endReached = newList.size == fromList.size
+                            url = response.url
                         )
                     )
                 }
@@ -240,7 +237,7 @@ class MainPageViewModel2(
             }
 
             is MainPageAction.Expand -> {
-                if (state.value.filter.loading || state.value.filter.endReached) return
+                if (state.value.filter.loading) return
                 viewModelScope.launch {
                     expand()
                 }
@@ -282,8 +279,7 @@ class MainPageViewModel2(
                                 category = if (action.type == DialogType.Category) action.selected else filter.query.category,
                                 orderBy = if (action.type == DialogType.OrderBy) action.selected else filter.query.orderBy,
                                 page = 0,
-                            ), items = persistentListOf(), error = null, url = "",
-                            endReached = false
+                            ), items = persistentListOf(), error = null, url = ""
                         ), dialog = null
                     )
                 }
