@@ -115,7 +115,9 @@ class CloudflareKiller : Interceptor {
         return lowerHtml.contains("id=\"vb-challenge-form\"") ||
                 lowerHtml.contains("id='vb-challenge-form'") ||
                 lowerHtml.contains("name=\"vb_challenge\"") ||
-                lowerHtml.contains("name='vb_challenge'")
+                lowerHtml.contains("name='vb_challenge'") ||
+                // visible text of the image captcha, in case the form markup changes
+                lowerHtml.contains("click on the similar image")
     }
 
     private fun isChallengeHtml(html: String): Boolean {
