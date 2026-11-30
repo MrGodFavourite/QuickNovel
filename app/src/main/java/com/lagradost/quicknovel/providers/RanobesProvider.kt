@@ -8,6 +8,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
 import java.util.Collections
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Ranobes provider.
@@ -15,6 +16,11 @@ import java.util.Collections
  * Chapters are NOT downloaded up front: [getChapters] returns placeholders ("Chapter N", url =
  * `<chapter list url>-------<index>-------<total>`) and [loadHtml] looks the real chapter up in
  * the site's chapter list page when it is opened. That keeps opening a novel to a single request.
+ *
+ * The chapter list pages (`/chapters/<id>/page/N/`) embed a JSON block with `count_all` (the real
+ * number of chapters), `limit` (rows per page, 25) and the rows of that page, NEWEST first. The
+ * chapter count shown on the novel page can differ from `count_all`, so a chapter is located from
+ * the `count_all` of the list itself, never from the novel page.
  *
  * Requests go through `app`, which uses the CloudflareKiller interceptor (usesCloudFlareKiller):
  * Cloudflare and Ranobes' own "security check" captcha are solved there, in a WebView. No custom
@@ -76,16 +82,26 @@ object RanobesProvider : MainAPI() {
     /** A chapter list page is reused for this long: neighbouring chapters share the same page. */
     private const val LIST_PAGE_TTL_MS = 120_000L
 
+    /** The site serves few novels per page, so one app page / search is built from several. */
+    private const val SITE_PAGES_PER_APP_PAGE = 3
+    private const val SEARCH_SITE_PAGES = 4
+
     private val coverUrlRegex = Regex("""url\(\s*['"]?([^'")\s]+)""")
     private val bookIdRegex = Regex("""/novels/(\d+)""")
 
-    /** page url -> (fetched at, chapter links oldest first), most recently used pages only. */
-    private val listPageCache: MutableMap<String, Pair<Long, List<String>>> =
+    /**
+     * One page of the chapter list: its chapter links NEWEST first (as the site sends them), the
+     * number of chapters of the whole novel (`count_all`, null if missing) and the rows per page.
+     */
+    private class ChapterListPage(val links: List<String>, val count: Int?, val limit: Int?)
+
+    /** page url -> (fetched at, page), most recently used pages only. */
+    private val listPageCache: MutableMap<String, Pair<Long, ChapterListPage>> =
         Collections.synchronizedMap(
-            object : LinkedHashMap<String, Pair<Long, List<String>>>(8, 0.75f, true) {
+            object : LinkedHashMap<String, Pair<Long, ChapterListPage>>(8, 0.75f, true) {
                 override fun removeEldestEntry(
-                    eldest: MutableMap.MutableEntry<String, Pair<Long, List<String>>>?
-                ) = size > 4
+                    eldest: MutableMap.MutableEntry<String, Pair<Long, ChapterListPage>>?
+                ) = size > 6
             }
         )
 
@@ -126,28 +142,72 @@ object RanobesProvider : MainAPI() {
         page: Int, mainCategory: String?, orderBy: String?, tag: String?
     ): HeadMainPageResponse {
         val base = if (tag.isNullOrBlank()) "$mainUrl/novels/" else "$mainUrl/tags/genre/$tag/"
-        val url = if (page <= 1) base else "${base}page/$page/"
-        return HeadMainPageResponse(url, parseCards(app.get(url).document))
+        fun pageUrl(sitePage: Int) = if (sitePage <= 1) base else "${base}page/$sitePage/"
+
+        // One app page spans several site pages, so the list always fills the screen and can scroll.
+        val firstSitePage = (page.coerceAtLeast(1) - 1) * SITE_PAGES_PER_APP_PAGE + 1
+        val cards = fetchCards(firstSitePage, SITE_PAGES_PER_APP_PAGE, ::pageUrl)
+        return HeadMainPageResponse(pageUrl(firstSitePage), cards)
+    }
+
+    /**
+     * Cards of [count] consecutive site pages starting at [first], without duplicates. Stops at the
+     * first empty / repeated page (end of the list). A failure on the first page is reported, a
+     * failure on a later one just ends the list there so the pages already loaded are kept.
+     */
+    private suspend fun fetchCards(
+        first: Int,
+        count: Int,
+        pageUrl: (Int) -> String
+    ): List<SearchResponse> {
+        val found = LinkedHashMap<String, SearchResponse>()
+        for (sitePage in first until first + count) {
+            val cards = try {
+                parseCards(app.get(pageUrl(sitePage)).document)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (sitePage == first) throw e
+                break
+            }
+            val before = found.size
+            cards.forEach { found.putIfAbsent(it.url, it) }
+            if (found.size == before) break
+        }
+        return found.values.toList()
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         // The site's own search page is filled by JavaScript, so use the catalogue title filter.
         val title = URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
-        val url = "$mainUrl/f/l.title=$title/sort=news_read/order=desc/"
-        return parseCards(app.get(url).document)
+        val base = "$mainUrl/f/l.title=$title/sort=news_read/order=desc/"
+        return fetchCards(1, SEARCH_SITE_PAGES) { sitePage ->
+            if (sitePage <= 1) base else "${base}page/$sitePage/"
+        }
     }
 
     // ---- novel page ----------------------------------------------------------------------
 
-    private fun getChapters(document: Document, bookUrl: String): List<ChapterData> {
+    private suspend fun getChapters(document: Document, bookUrl: String): List<ChapterData> {
         // a.read-continue exists twice: "Continue" (a chapter) and "Chapters list" (rel=index)
         val chapterListUrl = fixUrlNull(
             (document.selectFirst("a.read-continue[rel=index]")
                 ?: document.selectFirst("a.read-continue[href*=/chapters/]"))?.attr("href")
         ) ?: bookIdRegex.find(bookUrl)?.groupValues?.get(1)?.let { "$mainUrl/chapters/$it/" }
 
-        val totalChapters = document.selectFirst("li[title^=Glossary] span")?.text()
+        val novelPageTotal = document.selectFirst("li[title^=Glossary] span")?.text()
             ?.filter { it.isDigit() }?.toIntOrNull() ?: 0
+
+        // The chapter list knows the real count; the novel page can be off, which hides or shifts
+        // chapters. One extra request, and the page is cached for opening the first chapters.
+        val listCount = if (chapterListUrl == null) null else try {
+            getListPage(chapterListUrl.removeSuffix("/"), 1).count
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        val totalChapters = listCount ?: novelPageTotal
 
         if (chapterListUrl != null && totalChapters > ITEMS_PER_PAGE) {
             return (0..<totalChapters).map { index ->
@@ -257,45 +317,64 @@ object RanobesProvider : MainAPI() {
 
     // ---- chapters ------------------------------------------------------------------------
 
-    /** Chapter links of one chapter list page, oldest first. */
-    private fun parseChapterLinks(document: Document): List<String> {
+    /** Parses the JSON block of a chapter list page; null if there is none or it is unreadable. */
+    private fun parseListPage(document: Document): ChapterListPage? {
         // Current site: <script id="chapters-data">{json}</script>
         val json = document.selectFirst("script#chapters-data")?.data()?.trim()?.takeIf { it.isNotBlank() }
             // Old site: window.__DATA__ = {json}
             ?: document.selectFirst("script:containsData(window.__DATA__)")?.data()
                 ?.substringAfter("window.__DATA__ =")?.substringBeforeLast("}")?.trim()?.plus("}")
-            ?: return emptyList()
+            ?: return null
         return try {
-            parseJson<Root>(json).chapters.mapNotNull { it.link }.reversed()
+            val root = parseJson<Root>(json)
+            ChapterListPage(
+                links = root.chapters.mapNotNull { it.link },
+                count = root.countAll?.takeIf { it > 0 },
+                limit = root.limit?.takeIf { it > 0 }
+            )
         } catch (_: Throwable) {
-            emptyList()
+            null
         }
     }
 
-    /** Chapter links of list page [page] (1 = newest chapters). Neighbouring chapters share pages. */
-    private suspend fun getChapterLinks(listUrl: String, page: Int): List<String> {
+    /** List page [page] (1 = newest chapters). Neighbouring chapters share pages. */
+    private suspend fun getListPage(listUrl: String, page: Int): ChapterListPage {
         val pageUrl = if (page <= 1) "$listUrl/" else "$listUrl/page/$page/"
         val now = System.currentTimeMillis()
         listPageCache[pageUrl]?.takeIf { now - it.first < LIST_PAGE_TTL_MS }?.let { return it.second }
 
         val document = app.get(pageUrl).document
         requireNoCaptcha(document)
-        return parseChapterLinks(document).also { links ->
-            if (links.isNotEmpty()) listPageCache[pageUrl] = now to links
-        }
+        val listPage = parseListPage(document)
+            ?: throw ErrorLoadingException("Ranobes chapter list not readable: $pageUrl")
+        if (listPage.links.isNotEmpty()) listPageCache[pageUrl] = now to listPage
+        return listPage
     }
 
     /**
-     * Where chapter [index] (0 = oldest) of [total] is on the site's chapter list: the list page
-     * (1 = the newest [ITEMS_PER_PAGE] chapters) and its position in that page counted oldest first.
+     * Url of chapter [index] (0 = oldest). Counted from the newest end with the list's own
+     * `count_all`; every fetched page has to agree on that count, otherwise a chapter was published
+     * in between and the position is worked out again from a fresh first page.
      */
-    private fun locateChapter(index: Int, total: Int): Pair<Int, Int> {
-        val fromNewest = total - 1 - index
-        val page = fromNewest / ITEMS_PER_PAGE + 1
-        val totalPages = (total + ITEMS_PER_PAGE - 1) / ITEMS_PER_PAGE
-        val rowsInPage =
-            if (page == totalPages) total - (totalPages - 1) * ITEMS_PER_PAGE else ITEMS_PER_PAGE
-        return page to rowsInPage - 1 - fromNewest % ITEMS_PER_PAGE
+    private suspend fun resolveChapterUrl(listUrl: String, index: Int, fallbackTotal: Int): String? {
+        repeat(3) { attempt ->
+            val newest = getListPage(listUrl, 1)
+            val count = newest.count ?: fallbackTotal
+            if (index !in 0 until count) return null
+            val limit = newest.limit ?: ITEMS_PER_PAGE
+
+            val fromNewest = count - 1 - index
+            val page = fromNewest / limit + 1
+            val position = fromNewest % limit
+
+            val data = if (page == 1) newest else getListPage(listUrl, page)
+            if (data.count == null || data.count == count || attempt == 2) {
+                return data.links.getOrNull(position)
+            }
+            // The count changed between the first page and this one: forget the first page, retry.
+            listPageCache.remove("$listUrl/")
+        }
+        return null
     }
 
     /** The h1 also holds a link to the novel now, so only its own text is the chapter title. */
@@ -323,9 +402,8 @@ object RanobesProvider : MainAPI() {
 
         val index = parts[1].toIntOrNull() ?: return null
         val total = parts[2].toIntOrNull() ?: return null
-        val (page, position) = locateChapter(index, total)
 
-        val chapterUrl = getChapterLinks(parts[0].removeSuffix("/"), page).getOrNull(position)
+        val chapterUrl = resolveChapterUrl(parts[0].removeSuffix("/"), index, total)
             ?: return null
         return chapterHtml(app.get(chapterUrl).document)
     }
@@ -336,6 +414,10 @@ object RanobesProvider : MainAPI() {
     data class Root(
         @JsonProperty("chapters")
         val chapters: List<Chapter> = emptyList(),
+        @JsonProperty("count_all")
+        val countAll: Int? = null,
+        @JsonProperty("limit")
+        val limit: Int? = null,
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
