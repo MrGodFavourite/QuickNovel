@@ -14,22 +14,19 @@ import org.jsoup.nodes.TextNode
 import java.net.URLEncoder
 
 /**
- * Ranobes provider (DLE engine + DLE Filter module).
+ * Ranobes provider (DLE engine + DLE Filter module), modelled on the ranobes.lua plugin.
  *
- * Site layout (same as the ranobes.lua plugin):
+ * Site layout:
  *  - /novels/ and /f/<filters>/ : article.shortstory, only 10 novels per site page
- *  - /updates/                  : latest updates, 17 rows per page, every row links to a CHAPTER
+ *  - /updates/                  : latest updates, every row links to a CHAPTER
  *  - /chapters/<id>/page/N/     : JSON in <script id="chapters-data">, 25 chapters per page,
  *                                 NEWEST first (page 1 = the 25 newest chapters)
  *  - #arrticle                  : chapter text
  *
- * Chapter identity rules (this is what used to go wrong):
- *  - A chapter is always identified by its POSITION counted from the oldest (1 = oldest).
- *  - Real chapters keep the real URL from the site JSON.
- *  - Pages that could not be fetched while loading the book (rate limit / security check) become
- *    placeholder chapters "Chapter <pos>" with an internal URL (?ranobes_pos=<id>-<pos>). The real
- *    chapter is looked up when it is opened, using the site's CURRENT chapter count, so new
- *    chapters released in between can't shift the mapping.
+ * The chapter list is the concatenation of the real rows of every list page (like the plugin's
+ * "Full" mode). The site's counters (`count_all`, `pages_count`) are NOT used: they don't match
+ * the rows on every novel (224 shown for 217 real chapters, 124 for 128), so pages are simply
+ * followed until the site has no more rows.
  */
 object RanobesProvider : MainAPI() {
     override val name = "Ranobes"
@@ -53,11 +50,10 @@ object RanobesProvider : MainAPI() {
     /** Search is not paginated by the app, so fetch this many site pages in one go (10 each). */
     private const val SEARCH_SITE_PAGES = 5
 
-    /** Max number of /chapters/<id>/page/N/ pages fetched while loading a book (25 chapters each). */
-    private const val MAX_CHAPTER_LIST_PAGES = 120
+    /** Safety cap for /chapters/<id>/page/N/ pages followed while loading a book (25 each). */
+    private const val MAX_CHAPTER_LIST_PAGES = 200
 
     private const val DEFAULT_LIMIT = 25
-    private const val PLACEHOLDER_KEY = "ranobes_pos="
 
     // ---- browse options ----------------------------------------------------------------
     private val genres = listOf(
@@ -72,8 +68,8 @@ object RanobesProvider : MainAPI() {
 
     private const val SORT_UPDATES = "updates"
     override val orderBys = listOf(
-        "New novels" to "date;desc",
         "Latest updates" to SORT_UPDATES,
+        "New novels" to "date;desc",
         "Most viewed" to "news_read;desc",
         "Rating" to "rating",
         "Most chapters" to "d.chap-num;desc",
@@ -85,6 +81,7 @@ object RanobesProvider : MainAPI() {
     private val coverUrlRegex = Regex("""url\(\s*['"]?([^'")\s]+)""")
     private val novelIdRegex = Regex("""/novels/(\d+)""")
     private val mirrorRegex = Regex("""^https?://(?:www\.)?ranobes\.[a-z]+""", RegexOption.IGNORE_CASE)
+    private val chapterNumberRegex = Regex("""/(\d+)\.html""")
     private val chapterUrlRegex = Regex("""/([^/]+)-(\d+)/\d+\.html""")
     private val windowDataRegex =
         Regex("""window\.__DATA__\s*=\s*(\{.*\})""", RegexOption.DOT_MATCHES_ALL)
@@ -239,7 +236,7 @@ object RanobesProvider : MainAPI() {
     }
 
     private fun listUrl(page: Int, genre: String?, sort: String?): String {
-        val sortValue = sort?.takeIf { it.isNotBlank() } ?: "date;desc"
+        val sortValue = sort?.takeIf { it.isNotBlank() } ?: SORT_UPDATES
         if (sortValue == SORT_UPDATES && genre.isNullOrBlank()) {
             return pagePath("$mainUrl/updates/", page)
         }
@@ -251,7 +248,7 @@ object RanobesProvider : MainAPI() {
     override suspend fun loadMainPage(
         page: Int, mainCategory: String?, orderBy: String?, tag: String?
     ): HeadMainPageResponse {
-        val isUpdates = orderBy == SORT_UPDATES && tag.isNullOrBlank()
+        val isUpdates = (orderBy ?: SORT_UPDATES) == SORT_UPDATES && tag.isNullOrBlank()
         val first = (page - 1) * SITE_PAGES_PER_APP_PAGE + 1
         val last = first + SITE_PAGES_PER_APP_PAGE - 1
 
@@ -316,155 +313,79 @@ object RanobesProvider : MainAPI() {
     private fun chaptersUrl(id: String, sitePage: Int) =
         if (sitePage <= 1) "$mainUrl/chapters/$id/" else "$mainUrl/chapters/$id/page/$sitePage/"
 
-    /** One page of the site's chapter list (newest first). Null if it has no usable data. */
+    /** One page of the site's chapter list (newest first). Null when the page has no rows. */
     private suspend fun fetchChapterPage(id: String, sitePage: Int): Root? {
-        val root = parseChaptersData(fetchDocument(chaptersUrl(id, sitePage)))
+        val root = try {
+            parseChaptersData(fetchDocument(chaptersUrl(id, sitePage)))
+        } catch (e: RanobesNotFoundException) {
+            null
+        } catch (e: RanobesException) {
+            throw ErrorLoadingException(e.message)
+        }
         return root?.takeIf { it.chapters.isNotEmpty() }
     }
-
-    private fun Root.total(): Int = (countAll?.toInt() ?: 0).takeIf { it > 0 }
-        ?: (((pagesCount?.toInt() ?: 1) - 1) * pageLimit() + chapters.size)
-
-    private fun Root.pageLimit(): Int = limit?.toInt()?.takeIf { it > 0 } ?: DEFAULT_LIMIT
-
-    private fun Root.sitePages(): Int {
-        val fromSite = pagesCount?.toInt()?.takeIf { it > 0 }
-        return fromSite ?: ((total() + pageLimit() - 1) / pageLimit()).coerceAtLeast(1)
-    }
-
-    private fun placeholderUrl(id: String, pos: Int) =
-        "$mainUrl/chapters/$id/?$PLACEHOLDER_KEY$id-$pos"
 
     private fun chapterFromRow(ch: Chapter): ChapterData? {
         val link = toBase(ch.link) ?: return null
         val title = ch.title?.trim()?.takeIf { it.isNotBlank() }
-            ?: Regex("""/(\d+)\.html""").find(link)?.groupValues?.get(1)?.let { "Chapter $it" }
+            ?: chapterNumberRegex.find(link)?.groupValues?.get(1)?.let { "Chapter $it" }
             ?: link
         return newChapterData(title, link, fix = false)
     }
 
-    /**
-     * `count_all` can be inflated on Ranobes, so the exact chapter count is taken from the last
-     * list page: (pages - 1) * limit + chapters on that page.
-     */
-    private fun exactCount(first: Root, last: Root?): Int {
-        val pages = first.sitePages()
-        if (pages <= 1) return first.chapters.size
-        if (last == null) return first.total()
-        return (pages - 1) * first.pageLimit() + last.chapters.size
-    }
+    /** The "Last chapters" tab of the novel page, oldest first. Fresher than /chapters/. */
+    private fun scrollListChapters(document: Document): List<ChapterData> =
+        document.select("ul.chapters-scroll-list li").reversed().mapNotNull { li ->
+            val href = toBase(li.selectFirst("a")?.attr("href")) ?: return@mapNotNull null
+            val name = li.selectFirst("span.title")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: href
+            newChapterData(name, href, fix = false)
+        }
 
     /**
-     * Whole chapter list, oldest first. Pages that can't be fetched become placeholders so the
-     * list always has exactly `count` entries in the right order.
+     * The /chapters/<id>/ JSON can lag a few chapters behind the novel page. Anything the novel
+     * page lists after the newest chapter we already know is appended.
      */
+    private fun appendFreshChapters(chapters: MutableList<ChapterData>, document: Document) {
+        val fresh = scrollListChapters(document)
+        val known = chapters.mapTo(HashSet()) { it.url }
+        val lastKnown = fresh.indexOfLast { it.url in known }
+        if (lastKnown < 0) return // no overlap: can't tell what is new, leave the list alone
+        chapters.addAll(fresh.drop(lastKnown + 1).filter { known.add(it.url) })
+    }
+
+    /** Whole chapter list, oldest first, built from the real rows of every list page. */
     private suspend fun getChapters(document: Document, bookUrl: String): List<ChapterData> {
-        val id = bookIdOf(bookUrl) ?: return emptyList()
+        val id = bookIdOf(bookUrl) ?: return scrollListChapters(document)
+        val first = fetchChapterPage(id, 1) ?: return scrollListChapters(document)
+        val limit = first.limit?.toInt()?.takeIf { it > 0 } ?: DEFAULT_LIMIT
 
-        val first = try {
-            fetchChapterPage(id, 1)
-        } catch (e: RanobesException) {
-            null
-        }
-        if (first == null) {
-            // Fallback: the chapter list embedded in the novel page itself (newest ~20 only)
-            return document.select("ul.chapters-scroll-list li").reversed().mapNotNull { li ->
-                val href = toBase(li.selectFirst("a")?.attr("href")) ?: return@mapNotNull null
-                val name = li.selectFirst("span.title")?.text()?.trim()?.takeIf { it.isNotBlank() }
-                    ?: href
-                newChapterData(name, href, fix = false)
-            }
-        }
-
-        val limit = first.pageLimit()
-        val totalPages = first.sitePages()
-        val pages = HashMap<Int, Root>()
-        pages[1] = first
-        var stop = false
-
-        suspend fun tryFetch(p: Int) {
-            if (stop || pages.containsKey(p)) return
-            try {
-                fetchChapterPage(id, p)?.let { pages[p] = it }
-            } catch (e: RanobesBlockedException) {
-                stop = true // blocked: don't hammer, the rest becomes placeholders
-            } catch (e: RanobesException) {
-                // single page failed, keep going
-            }
-        }
-
-        // last page first: it gives the exact chapter count
-        if (totalPages > 1) tryFetch(totalPages)
-        val count = exactCount(first, pages[totalPages])
-        for (p in 2 until totalPages) {
-            if (p > MAX_CHAPTER_LIST_PAGES) break
-            tryFetch(p)
-        }
-
-        val result = ArrayList<ChapterData>(count)
-        for (p in totalPages downTo 1) {
-            val startIdx = (p - 1) * limit                       // 0 = newest chapter
-            val endIdx = minOf(p * limit, count) - 1
-            val data = pages[p]
-            if (data != null && data.chapters.size == endIdx - startIdx + 1) {
-                result.addAll(data.chapters.reversed().mapNotNull { chapterFromRow(it) })
-            } else {
-                // page missing or inconsistent -> positional placeholders, oldest first
-                for (idx in endIdx downTo startIdx) {
-                    val pos = count - idx
-                    result.add(newChapterData("Chapter $pos", placeholderUrl(id, pos), fix = false))
+        val seen = HashSet<String>()
+        val newestFirst = ArrayList<ChapterData>()
+        fun addRows(root: Root): Int {
+            var added = 0
+            for (row in root.chapters) {
+                val chapter = chapterFromRow(row) ?: continue
+                if (seen.add(chapter.url)) {
+                    newestFirst.add(chapter)
+                    added++
                 }
             }
-        }
-        return result
-    }
-
-    // ---- resolving placeholder chapters ----------------------------------------------------
-    private class FirstPage(val fetchedAt: Long, val root: Root, val count: Int)
-
-    private val firstPageCache = java.util.concurrent.ConcurrentHashMap<String, FirstPage>()
-    private val pageCache: MutableMap<String, Root> = java.util.Collections.synchronizedMap(
-        object : LinkedHashMap<String, Root>(32, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Root>?) = size > 30
-        }
-    )
-    private val cacheMutex = Mutex()
-
-    /** Page 1 of the list plus the exact chapter count; refreshed after 60 s. */
-    private suspend fun currentFirstPage(id: String, force: Boolean = false): FirstPage? =
-        cacheMutex.withLock {
-            val cached = firstPageCache[id]
-            val now = System.currentTimeMillis()
-            if (!force && cached != null && now - cached.fetchedAt < 60_000) return@withLock cached
-            val root = fetchChapterPage(id, 1) ?: return@withLock null
-            val pages = root.sitePages()
-            val last = if (pages > 1) fetchChapterPage(id, pages) else null
-            FirstPage(now, root, exactCount(root, last)).also { firstPageCache[id] = it }
+            return added
         }
 
-    private suspend fun resolvePlaceholder(id: String, pos: Int): Chapter? {
-        var first = currentFirstPage(id) ?: return null
-        repeat(3) {
-            val count = first.count
-            if (pos < 1 || pos > count) return null
-            val limit = first.root.pageLimit()
-            val idx = count - pos                  // 0 = newest
-            val sitePage = idx / limit + 1
-            val inPage = idx % limit
-
-            val data = if (sitePage == 1) {
-                first.root
-            } else {
-                val key = "$id:$count:$sitePage"
-                pageCache[key] ?: (fetchChapterPage(id, sitePage) ?: return null).also {
-                    pageCache[key] = it
-                }
-            }
-            // the site's page count must still match ours, otherwise chapters were added meanwhile
-            if (data.sitePages() == first.root.sitePages()) return data.chapters.getOrNull(inPage)
-            first = currentFirstPage(id, force = true) ?: return null
+        // Follow the pages until the site runs out of rows: a short page is the last one, and a
+        // page that adds nothing new (the site repeating an earlier page) ends the walk too.
+        var page = 1
+        var data: Root = first
+        while (addRows(data) > 0 && data.chapters.size >= limit && page < MAX_CHAPTER_LIST_PAGES) {
+            page++
+            data = fetchChapterPage(id, page) ?: break
         }
-        return null
+
+        val chapters = newestFirst.reversed().toMutableList()
+        appendFreshChapters(chapters, document)
+        return chapters
     }
 
     // ---- book details --------------------------------------------------------------------
@@ -539,20 +460,7 @@ object RanobesProvider : MainAPI() {
 
     // ---- chapter text --------------------------------------------------------------------
     override suspend fun loadHtml(url: String): String? {
-        val placeholder = url.substringAfter(PLACEHOLDER_KEY, "")
-        var injectedTitle: String? = null
-        val targetUrl = if (placeholder.isNotEmpty()) {
-            val parts = placeholder.split("-")
-            val id = parts.getOrNull(0) ?: return null
-            val pos = parts.getOrNull(1)?.toIntOrNull() ?: return null
-            val row = resolvePlaceholder(id, pos) ?: return null
-            injectedTitle = row.title?.trim()
-            toBase(row.link) ?: return null
-        } else {
-            url
-        }
-
-        val document = fetchDocument(targetUrl)
+        val document = fetchDocument(url)
         val content = (document.selectFirst("#arrticle") ?: document.selectFirst("div.text"))
             ?.clone() ?: return null
 
@@ -565,11 +473,8 @@ object RanobesProvider : MainAPI() {
             if (src.isNotBlank()) toBase(src)?.let { img.attr("src", it) }
         }
 
-        val body = content.html()
-        if (body.isBlank()) return null
-        // The app already writes the chapter name above the text. Only placeholder chapters
-        // ("Chapter 57") get the real site title as a first line, since their name is symbolic.
-        return if (injectedTitle.isNullOrBlank()) body else "<p><b>${Jsoup.parse(injectedTitle).text()}</b></p>\n$body"
+        // The app already writes the chapter name above the text, so no title is added here.
+        return content.html().takeIf { it.isNotBlank() }
     }
 
     /** Wraps loose text lines in <p> (left behind where an ad was removed) and drops junk lines. */
@@ -634,21 +539,13 @@ object RanobesProvider : MainAPI() {
     // ---- json models ---------------------------------------------------------------------
     @JsonIgnoreProperties(ignoreUnknown = true)
     data class Root(
-        @JsonProperty("book_title") val bookTitle: String? = null,
-        @JsonProperty("book_link") val bookLink: String? = null,
-        @JsonProperty("book_id") val bookId: Long? = null,
         @JsonProperty("chapters") val chapters: List<Chapter> = emptyList(),
-        @JsonProperty("pages_count") val pagesCount: Long? = null,
-        @JsonProperty("count_all") val countAll: Long? = null,
-        @JsonProperty("cstart") val cstart: Long? = null,
         @JsonProperty("limit") val limit: Long? = null,
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     data class Chapter(
-        @JsonProperty("id") val id: String? = null,
         @JsonProperty("title") val title: String? = null,
-        @JsonProperty("date") val date: String? = null,
         @JsonProperty("link") val link: String? = null,
     )
 
