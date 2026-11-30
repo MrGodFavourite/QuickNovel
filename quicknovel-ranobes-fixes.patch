@@ -1,0 +1,243 @@
+diff --git a/app/src/main/java/com/lagradost/quicknovel/providers/RanobesProvider.kt b/app/src/main/java/com/lagradost/quicknovel/providers/RanobesProvider.kt
+index 5646449..4ac7b34 100644
+--- a/app/src/main/java/com/lagradost/quicknovel/providers/RanobesProvider.kt
++++ b/app/src/main/java/com/lagradost/quicknovel/providers/RanobesProvider.kt
+@@ -8,6 +8,7 @@ import org.jsoup.Jsoup
+ import org.jsoup.nodes.Document
+ import java.net.URLEncoder
+ import java.util.Collections
++import kotlin.coroutines.cancellation.CancellationException
+ 
+ /**
+  * Ranobes provider.
+@@ -16,6 +17,11 @@ import java.util.Collections
+  * `<chapter list url>-------<index>-------<total>`) and [loadHtml] looks the real chapter up in
+  * the site's chapter list page when it is opened. That keeps opening a novel to a single request.
+  *
++ * The chapter list is paginated from the OLDEST end (the last page holds the oldest chapters and
++ * its size, and the size of the newest page, are not a multiple of the page size), and the chapter
++ * count on the novel page does not describe that layout. So chapters are located by counting from
++ * the oldest page, using the real number of rows on it, never by guessing from the total.
++ *
+  * Requests go through `app`, which uses the CloudflareKiller interceptor (usesCloudFlareKiller):
+  * Cloudflare and Ranobes' own "security check" captcha are solved there, in a WebView. No custom
+  * headers are sent here on purpose, so the interceptor's captured browser session stays valid.
+@@ -76,16 +82,23 @@ object RanobesProvider : MainAPI() {
+     /** A chapter list page is reused for this long: neighbouring chapters share the same page. */
+     private const val LIST_PAGE_TTL_MS = 120_000L
+ 
++    /** The site serves few novels per page, so one app page / search is built from several. */
++    private const val SITE_PAGES_PER_APP_PAGE = 3
++    private const val SEARCH_SITE_PAGES = 4
++
+     private val coverUrlRegex = Regex("""url\(\s*['"]?([^'")\s]+)""")
+     private val bookIdRegex = Regex("""/novels/(\d+)""")
+ 
+-    /** page url -> (fetched at, chapter links oldest first), most recently used pages only. */
+-    private val listPageCache: MutableMap<String, Pair<Long, List<String>>> =
++    /** One page of the chapter list: its chapter links (oldest first) and the last page number. */
++    private class ChapterListPage(val links: List<String>, val lastPage: Int?)
++
++    /** page url -> (fetched at, page), most recently used pages only. */
++    private val listPageCache: MutableMap<String, Pair<Long, ChapterListPage>> =
+         Collections.synchronizedMap(
+-            object : LinkedHashMap<String, Pair<Long, List<String>>>(8, 0.75f, true) {
++            object : LinkedHashMap<String, Pair<Long, ChapterListPage>>(8, 0.75f, true) {
+                 override fun removeEldestEntry(
+-                    eldest: MutableMap.MutableEntry<String, Pair<Long, List<String>>>?
+-                ) = size > 4
++                    eldest: MutableMap.MutableEntry<String, Pair<Long, ChapterListPage>>?
++                ) = size > 6
+             }
+         )
+ 
+@@ -126,15 +139,48 @@ object RanobesProvider : MainAPI() {
+         page: Int, mainCategory: String?, orderBy: String?, tag: String?
+     ): HeadMainPageResponse {
+         val base = if (tag.isNullOrBlank()) "$mainUrl/novels/" else "$mainUrl/tags/genre/$tag/"
+-        val url = if (page <= 1) base else "${base}page/$page/"
+-        return HeadMainPageResponse(url, parseCards(app.get(url).document))
++        fun pageUrl(sitePage: Int) = if (sitePage <= 1) base else "${base}page/$sitePage/"
++
++        // One app page spans several site pages, so the list always fills the screen and can scroll.
++        val firstSitePage = (page.coerceAtLeast(1) - 1) * SITE_PAGES_PER_APP_PAGE + 1
++        val cards = fetchCards(firstSitePage, SITE_PAGES_PER_APP_PAGE, ::pageUrl)
++        return HeadMainPageResponse(pageUrl(firstSitePage), cards)
++    }
++
++    /**
++     * Cards of [count] consecutive site pages starting at [first], without duplicates. Stops at the
++     * first empty / repeated page (end of the list). A failure on the first page is reported, a
++     * failure on a later one just ends the list there so the pages already loaded are kept.
++     */
++    private suspend fun fetchCards(
++        first: Int,
++        count: Int,
++        pageUrl: (Int) -> String
++    ): List<SearchResponse> {
++        val found = LinkedHashMap<String, SearchResponse>()
++        for (sitePage in first until first + count) {
++            val cards = try {
++                parseCards(app.get(pageUrl(sitePage)).document)
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Throwable) {
++                if (sitePage == first) throw e
++                break
++            }
++            val before = found.size
++            cards.forEach { found.putIfAbsent(it.url, it) }
++            if (found.size == before) break
++        }
++        return found.values.toList()
+     }
+ 
+     override suspend fun search(query: String): List<SearchResponse> {
+         // The site's own search page is filled by JavaScript, so use the catalogue title filter.
+         val title = URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
+-        val url = "$mainUrl/f/l.title=$title/sort=news_read/order=desc/"
+-        return parseCards(app.get(url).document)
++        val base = "$mainUrl/f/l.title=$title/sort=news_read/order=desc/"
++        return fetchCards(1, SEARCH_SITE_PAGES) { sitePage ->
++            if (sitePage <= 1) base else "${base}page/$sitePage/"
++        }
+     }
+ 
+     // ---- novel page ----------------------------------------------------------------------
+@@ -272,30 +318,45 @@ object RanobesProvider : MainAPI() {
+         }
+     }
+ 
+-    /** Chapter links of list page [page] (1 = newest chapters). Neighbouring chapters share pages. */
+-    private suspend fun getChapterLinks(listUrl: String, page: Int): List<String> {
++    /** Highest page number in the pagination bar, null when there is none. */
++    private fun parseLastPage(document: Document): Int? =
++        document.select(".pages a, .pages span")
++            .mapNotNull { it.text().trim().toIntOrNull() }
++            .maxOrNull()
++
++    /** List page [page] (1 = newest chapters). Neighbouring chapters share pages. */
++    private suspend fun getListPage(listUrl: String, page: Int): ChapterListPage {
+         val pageUrl = if (page <= 1) "$listUrl/" else "$listUrl/page/$page/"
+         val now = System.currentTimeMillis()
+         listPageCache[pageUrl]?.takeIf { now - it.first < LIST_PAGE_TTL_MS }?.let { return it.second }
+ 
+         val document = app.get(pageUrl).document
+         requireNoCaptcha(document)
+-        return parseChapterLinks(document).also { links ->
+-            if (links.isNotEmpty()) listPageCache[pageUrl] = now to links
+-        }
++        val listPage = ChapterListPage(parseChapterLinks(document), parseLastPage(document))
++        if (listPage.links.isNotEmpty()) listPageCache[pageUrl] = now to listPage
++        return listPage
+     }
+ 
+     /**
+-     * Where chapter [index] (0 = oldest) of [total] is on the site's chapter list: the list page
+-     * (1 = the newest [ITEMS_PER_PAGE] chapters) and its position in that page counted oldest first.
++     * Url of chapter [index] (0 = oldest). The list is counted from the oldest page: the real number
++     * of rows on that page is used, so a different row count on the oldest or newest page (or a
++     * chapter count that does not match the list) can no longer shift every chapter.
+      */
+-    private fun locateChapter(index: Int, total: Int): Pair<Int, Int> {
+-        val fromNewest = total - 1 - index
+-        val page = fromNewest / ITEMS_PER_PAGE + 1
+-        val totalPages = (total + ITEMS_PER_PAGE - 1) / ITEMS_PER_PAGE
+-        val rowsInPage =
+-            if (page == totalPages) total - (totalPages - 1) * ITEMS_PER_PAGE else ITEMS_PER_PAGE
+-        return page to rowsInPage - 1 - fromNewest % ITEMS_PER_PAGE
++    private suspend fun resolveChapterUrl(listUrl: String, index: Int, total: Int): String? {
++        val newest = getListPage(listUrl, 1)
++        // No pagination bar: fall back to the chapter count.
++        val lastPage = (newest.lastPage ?: ((total + ITEMS_PER_PAGE - 1) / ITEMS_PER_PAGE))
++            .coerceAtLeast(1)
++        if (lastPage == 1) return newest.links.getOrNull(index)
++
++        val oldest = getListPage(listUrl, lastPage).links
++        if (index < oldest.size) return oldest[index]
++
++        // Every page between the newest and the oldest one is full.
++        val fromOldest = index - oldest.size
++        val page = lastPage - 1 - fromOldest / ITEMS_PER_PAGE
++        if (page < 1) return null
++        return getListPage(listUrl, page).links.getOrNull(fromOldest % ITEMS_PER_PAGE)
+     }
+ 
+     /** The h1 also holds a link to the novel now, so only its own text is the chapter title. */
+@@ -323,9 +384,8 @@ object RanobesProvider : MainAPI() {
+ 
+         val index = parts[1].toIntOrNull() ?: return null
+         val total = parts[2].toIntOrNull() ?: return null
+-        val (page, position) = locateChapter(index, total)
+ 
+-        val chapterUrl = getChapterLinks(parts[0].removeSuffix("/"), page).getOrNull(position)
++        val chapterUrl = resolveChapterUrl(parts[0].removeSuffix("/"), index, total)
+             ?: return null
+         return chapterHtml(app.get(chapterUrl).document)
+     }
+diff --git a/app/src/main/java/com/lagradost/quicknovel/ui/mainpage/MainPageViewModel2.kt b/app/src/main/java/com/lagradost/quicknovel/ui/mainpage/MainPageViewModel2.kt
+index 03d038e..6dbdc72 100644
+--- a/app/src/main/java/com/lagradost/quicknovel/ui/mainpage/MainPageViewModel2.kt
++++ b/app/src/main/java/com/lagradost/quicknovel/ui/mainpage/MainPageViewModel2.kt
+@@ -55,6 +55,7 @@ data class FilterState(
+     val error: Throwable? = null,
+     val url: String = "",
+     val query: FilterQuery = FilterQuery(),
++    val endReached: Boolean = false,
+ )
+ 
+ @Immutable
+@@ -182,7 +183,9 @@ class MainPageViewModel2(
+                             error = null,
+                             items = newList,
+                             query = from.copy(page = nextPage),
+-                            url = response.url
++                            url = response.url,
++                            // nothing new came back: the end of the list, stop asking for more
++                            endReached = newList.size == fromList.size
+                         )
+                     )
+                 }
+@@ -237,7 +240,7 @@ class MainPageViewModel2(
+             }
+ 
+             is MainPageAction.Expand -> {
+-                if (state.value.filter.loading) return
++                if (state.value.filter.loading || state.value.filter.endReached) return
+                 viewModelScope.launch {
+                     expand()
+                 }
+@@ -279,7 +282,8 @@ class MainPageViewModel2(
+                                 category = if (action.type == DialogType.Category) action.selected else filter.query.category,
+                                 orderBy = if (action.type == DialogType.OrderBy) action.selected else filter.query.orderBy,
+                                 page = 0,
+-                            ), items = persistentListOf(), error = null, url = ""
++                            ), items = persistentListOf(), error = null, url = "",
++                            endReached = false
+                         ), dialog = null
+                     )
+                 }
+diff --git a/app/src/main/java/com/lagradost/quicknovel/ui/mainpage/MainScreen.kt b/app/src/main/java/com/lagradost/quicknovel/ui/mainpage/MainScreen.kt
+index 83757ba..ea0935f 100644
+--- a/app/src/main/java/com/lagradost/quicknovel/ui/mainpage/MainScreen.kt
++++ b/app/src/main/java/com/lagradost/quicknovel/ui/mainpage/MainScreen.kt
+@@ -159,8 +159,17 @@ fun MainPageScreen(state: MainPageState, action: (MainPageAction) -> Unit) {
+             searchAction = searchAction,
+         )
+ 
+-        LaunchedEffect(shouldLoadMore.value) {
+-            if (shouldLoadMore.value && state.filter.error == null && !state.filter.loading) {
++        // Keyed on the item count and loading state too: when everything loaded so far fits on the
++        // screen shouldLoadMore stays true and would never fire again, so loading stalled.
++        LaunchedEffect(
++            shouldLoadMore.value,
++            state.filter.items.size,
++            state.filter.loading,
++            state.filter.endReached
++        ) {
++            if (shouldLoadMore.value && !state.openQuery && state.filter.error == null
++                && !state.filter.loading && !state.filter.endReached
++            ) {
+                 action(MainPageAction.Expand)
+             }
+         }
