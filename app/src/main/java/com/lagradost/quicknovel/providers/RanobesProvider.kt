@@ -6,6 +6,7 @@ import com.lagradost.quicknovel.*
 import com.lagradost.quicknovel.util.AppUtils.parseJson
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.util.Collections
 import kotlin.coroutines.cancellation.CancellationException
@@ -127,6 +128,22 @@ object RanobesProvider : MainAPI() {
         return fixUrlNull(match.groupValues[1])
     }
 
+    /**
+     * Cover of a card. The site now uses <figure class="cover"><img class="cover__img" src=..>,
+     * older layouts used a background-image style on the figure.
+     */
+    private fun coverOf(card: Element): String? {
+        val img = card.selectFirst("figure.cover img, a.poster img, img.cover__img")
+        val src = img?.let {
+            it.attr("src").ifBlank { it.attr("data-src") }.ifBlank { it.attr("data-original") }
+        }
+        if (!src.isNullOrBlank() && !src.startsWith("data:")) return fixUrlNull(src)
+        return coverFromStyle(
+            (card.selectFirst("figure.cover")
+                ?: card.selectFirst("div.cont.showcont > div > a > figure"))?.attr("style")
+        )
+    }
+
     /** Novel cards of /tags/genre/.. and /f/.. pages (article.shortstory, formerly div.short-cont). */
     private fun parseCards(document: Document): List<SearchResponse> {
         requireNoCaptcha(document)
@@ -135,10 +152,7 @@ object RanobesProvider : MainAPI() {
                 val link = card.selectFirst("h2.title > a") ?: return@mapNotNull null
                 val url = fixUrlNull(link.attr("href")) ?: return@mapNotNull null
                 newSearchResponse(name = link.text(), url = url) {
-                    posterUrl = coverFromStyle(
-                        (card.selectFirst("figure.cover")
-                            ?: card.selectFirst("div.cont.showcont > div > a > figure"))?.attr("style")
-                    )
+                    posterUrl = coverOf(card)
                 }
             }
     }
